@@ -4,6 +4,8 @@ import { fileIo as fs, picker } from '@kit.CoreFileKit';
 import { http } from '@kit.NetworkKit';
 import { acquireHttpRequest, retireHttpRequest } from './HttpRequestLifecycle';
 import { getAbilityContext } from '../shared/AppRuntime';
+import { ehDownloadFileStore } from './EhDownloadFileStore';
+import { exists } from '../shared/FileUtils';
 
 // 应用内下载 hap 到用户选择的目录（默认「下载」），不尝试安装：
 // 系统没有 hap 安装器，安装交给 HDC 或调试助手。
@@ -100,7 +102,22 @@ export async function saveUpdateHap(url: string,
     }
     fs.closeSync(tempFile);
     tempFile = null;
-    // 下载完成，弹系统保存选择器让用户选落盘位置（保持既有交互）
+    // 落盘位置优先用公共下载根下的 EhViewerUpdates 子目录：
+    // 用户当初授权过该目录，文件管理器和调试助手都能直接看到，
+    // 指引弹窗可以给出明确路径；目录未授权时才回退到系统保存选择器。
+    try {
+      const updatesDir = ehDownloadFileStore.publicDownloadRoot(context) + '/EhViewerUpdates';
+      if (!exists(updatesDir)) {
+        fs.mkdirSync(updatesDir, true);
+      }
+      const target = updatesDir + '/' + fileName;
+      fs.copyFileSync(tempPath, target);
+      result.ok = true;
+      result.path = target;
+      return result;
+    } catch (_publicDirError) {
+      // 公共目录未授权或写入失败：回退为用户手选位置
+    }
     const options = new picker.DocumentSaveOptions();
     options.newFileNames = [fileName];
     const viewPicker = new picker.DocumentViewPicker(context);
@@ -111,7 +128,7 @@ export async function saveUpdateHap(url: string,
     }
     fs.copyFile(tempPath, uris[0]);
     result.ok = true;
-    result.path = fileName;
+    result.path = uris[0];
     return result;
   } catch (error) {
     const err = error as BusinessError;
