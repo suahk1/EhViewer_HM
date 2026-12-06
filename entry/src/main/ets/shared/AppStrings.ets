@@ -2884,6 +2884,18 @@ export function zhText(text: string): string {
     case 'Git commit': return 'Git 提交';
     case 'Branch and describe from the build workspace': return '构建工作区分支和 describe 信息';
     case 'Check for updates': return '检查更新';
+    case 'Update downloaded': return '安装包已下载';
+    case 'Update download failed': return '安装包下载失败';
+    case 'Package saved to': return '保存位置：';
+    case 'Install steps guidance': return '系统限制，应用无法自动安装自己，需要借助安装工具完成：\n1. 打开你平时安装应用使用的调试助手类工具\n2. 在工具里选择上面这个 .hap 文件进行安装\n3. 安装会覆盖旧版本，数据保留';
+    case 'Update downloaded': return '安装包已下载';
+    case 'Update download failed': return '安装包下载失败';
+    case 'Package saved to': return '保存位置：';
+    case 'Install steps guidance': return '系统限制，应用无法自动安装自己，需要借助安装工具完成：\n1. 打开你平时安装应用使用的调试助手类工具\n2. 在工具里选择上面这个 .hap 文件进行安装\n3. 安装会覆盖旧版本，数据保留';
+    case 'Update downloaded': return '安装包已下载';
+    case 'Update download failed': return '安装包下载失败';
+    case 'Package saved to': return '保存位置：';
+    case 'Install steps guidance': return '系统限制，应用无法自动安装自己，需要借助安装工具完成：\n1. 打开你平时安装应用使用的调试助手类工具\n2. 在工具里选择上面这个 .hap 文件进行安装\n3. 安装会覆盖旧版本，数据保留';
     case 'Check the latest GitHub release': return '检查 GitHub 最新发布版本';
     case 'Update tag translation database': return '更新标签翻译数据库';
     case 'Check for and download the latest Chinese tag translations': return '检查并下载最新的中文标签翻译数据';

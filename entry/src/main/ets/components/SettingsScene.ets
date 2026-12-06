@@ -2009,9 +2009,14 @@ export struct SettingsScene {
     this.blockingBusyVisible = false;
     if (!result.ok) {
       this.statusText = result.message;
+      this.showResult('Check for updates', uiText('Update download failed') + '\n' + result.message);
       return;
     }
-    this.statusText = uiText('Package saved') + ': ' + result.path + ' — ' + uiText('install via HDC or debug assistant');
+    // 下载完成必须弹正式结果框：原来只写一行顶部状态字，
+    // 用户拿不到「文件在哪、下一步怎么装」的信息，看着像下载完就断了。
+    this.statusText = uiText('Package saved') + ': ' + result.path;
+    this.showResult('Update downloaded', uiText('Package saved to') + '\n' + result.path + '\n\n' +
+      uiText('Install steps guidance'));
   }
 
   private exportAppLog(): void {
