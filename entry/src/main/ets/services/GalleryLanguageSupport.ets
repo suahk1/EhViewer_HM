@@ -1,5 +1,11 @@
 export function normalizeGalleryLanguageCode(value: string): string {
-  switch (value.trim().toLowerCase()) {
+  // F-139：剥掉 translated 变体后缀（'English TR'/'english_tr' 等）统一查表，
+  // 映射表缺某个语言的 _tr 变体时不再漏出原始长串。
+  const key = value.trim().toLowerCase()
+    .replace(/\s*translated\s*$/, '')
+    .replace(/[_ ]tr$/, '')
+    .trim();
+  switch (key) {
     case 'en':
     case 'english': return 'EN';
     case 'zh':

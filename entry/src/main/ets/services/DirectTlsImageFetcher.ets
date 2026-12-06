@@ -1,5 +1,6 @@
 import { socket } from '@kit.NetworkKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
+import { builtInHostPlanForUrl } from './NetworkConfig';
 
 // DNS 与 TLS 全灭时的最后兜底：TCPSocket + TLSSocket 裸拉图片。
 // 适用场景：移动网络对境外图片 CDN 的域名 SNI 做阻断（ClientHello 即被 RST），
@@ -235,8 +236,29 @@ export function fetchImageOverDirectTls(options: DirectTlsFetchOptions): Promise
 const DIRECT_TLS_USER_AGENT: string =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0 Safari/537.36 EhViewerHarmony/0.1';
 
+// F-211：原实现只硬编码 185.132.132.76 一个 IP，单点挂掉就整条裸拉路径失效。
+// 改为从内置路由表取该主机的全部 IPv4，按顺序试（与 RCP 重试同一批边缘 IP）。
+function builtInIpsForUrl(imageUrl: string): string[] {
+  const ips: string[] = [];
+  for (let i = 0; i < 8; i++) {
+    const plan = builtInHostPlanForUrl(imageUrl, i);
+    if (plan === null) {
+      break;
+    }
+    const match = /^https?:\/\/([^\/?#:]+)/i.exec(plan.url);
+    if (match === null) {
+      break;
+    }
+    if (ips.indexOf(match[1]) < 0) {
+      ips.push(match[1]);
+    }
+  }
+  return ips;
+}
+
 export function fetchImageFileOverDirectTls(imageUrl: string, destPath: string,
-  referer: string): Promise<string> {
+  referer: string, connectTimeoutMs: number = DEFAULT_CONNECT_TIMEOUT_MS,
+  totalTimeoutMs: number = DEFAULT_TOTAL_TIMEOUT_MS, maxAttempts: number = 8): Promise<string> {
   const schemeEnd = imageUrl.indexOf('://');
   if (schemeEnd < 0) {
     return Promise.resolve('');
@@ -252,12 +274,15 @@ export function fetchImageFileOverDirectTls(imageUrl: string, destPath: string,
   if (hash >= 0) {
     path = path.substring(0, hash);
   }
-  const ipCandidates: string[] = ['185.132.132.76'];
+  const ipCandidates: string[] = builtInIpsForUrl(imageUrl);
   if (host === 'upld.e-hentai.org') {
     ipCandidates.unshift('89.149.221.236');
   }
+  if (ipCandidates.length === 0) {
+    ipCandidates.push('185.132.132.76');
+  }
   const attemptWith = async (index: number): Promise<string> => {
-    if (index >= ipCandidates.length) {
+    if (index >= ipCandidates.length || index >= maxAttempts) {
       return '';
     }
     let bytes: Uint8Array;
@@ -267,7 +292,9 @@ export function fetchImageFileOverDirectTls(imageUrl: string, destPath: string,
         host: host,
         path: path,
         referer: referer,
-        userAgent: DIRECT_TLS_USER_AGENT
+        userAgent: DIRECT_TLS_USER_AGENT,
+        connectTimeoutMs: connectTimeoutMs,
+        totalTimeoutMs: totalTimeoutMs
       });
     } catch (error) {
       console.info('[DirectTls] attempt ' + ipCandidates[index] + ' error: ' +

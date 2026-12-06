@@ -317,8 +317,14 @@ export struct SettingsDetailPanel {
   }
 
   private rebuildSettingsRows(): void {
+    const startedAt = Date.now();
     this.rows = settingsRowsForPanel(this.panel, this.themeName, this.settingEntries,
       this.readerCacheSizeText, this.downloadRedundancyText);
+    const cost = Date.now() - startedAt;
+    if (cost > 30) {
+      console.info('[SettingsPerf] rows panel=' + this.panel + ' rows=' + this.rows.length.toString() +
+        ' cost=' + cost.toString() + 'ms');
+    }
   }
 
   private onPanelChanged(): void {

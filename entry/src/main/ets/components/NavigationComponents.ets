@@ -3,8 +3,9 @@ import { ehCookieStore } from '../services/EhCookieStore';
 import { DownloadInfo, ehDownloadStore } from '../services/EhDownloadStore';
 import { HomeLimits, HomeLimitsResult, homeLimitsService } from '../services/HomeLimitsService';
 import { appSettingsStore } from '../services/AppSettingsStore';
+import { healLocalDirectoryBindings } from '../services/LocalBindingHealService';
 import { MAIN_CONTENT_WIDTH_VP_KEY } from '../services/WindowChromeController';
-import { BOTTOM_AVOID_HEIGHT_KEY, LANGUAGE_REVISION_KEY, STATUS_BAR_HEIGHT_KEY, THEME_REVISION_KEY, downloadQueueSummary, getAbilityContext, uiText, uiStatusText, DrawerItem, DRAWER_ITEMS, APP_TOAST_MESSAGE_KEY, APP_TOAST_REVISION_KEY } from '../shared/AppRuntime';
+import { BOTTOM_AVOID_HEIGHT_KEY, LANGUAGE_REVISION_KEY, STATUS_BAR_HEIGHT_KEY, THEME_REVISION_KEY, downloadQueueSummary, getAbilityContext, prewarmLocalPresence, uiText, uiStatusText, DrawerItem, DRAWER_ITEMS, APP_TOAST_MESSAGE_KEY, APP_TOAST_REVISION_KEY } from '../shared/AppRuntime';
 import {
   REMOTE_SYNC_ACTIVE_KEY,
   REMOTE_SYNC_DETAIL_VISIBLE_KEY,
@@ -106,7 +107,11 @@ export struct EhDrawer {
     }, () => {});
     const ctx = getAbilityContext();
     if (ctx !== undefined) {
-      ehDownloadStore.load(ctx).catch(() => {});
+      ehDownloadStore.load(ctx).then(() => {
+        prewarmLocalPresence();
+        // F-176：启动即核对「记录 ↔ 本地目录」绑定，别等用户点进下载页才自愈。
+        healLocalDirectoryBindings(ctx).catch(() => {});
+      }).catch(() => {});
     }
   }
 

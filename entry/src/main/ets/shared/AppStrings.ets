@@ -583,8 +583,8 @@ function simplifiedUiStatusText(text: string): string {
   if (text.indexOf('Invalid proxy port: ') === 0) {
     return '代理端口无效：' + text.substring('Invalid proxy port: '.length);
   }
-  if (text === 'Restore download items needs an ability context') {
-    return '恢复下载项需要 Ability 上下文';
+  if (text === 'ZIP import needs an ability context') {
+    return '导入 ZIP 包需要 Ability 上下文';
   }
   if (text === 'Preparing public Downloads access...') {
     return '正在准备访问系统下载目录...';
@@ -621,21 +621,8 @@ function simplifiedUiStatusText(text: string): string {
   if (text === 'Downloads access was not granted') {
     return '未授权访问下载目录';
   }
-  if (text === 'Scanning downloaded folders...') {
-    return '正在扫描已下载文件夹...';
-  }
-  if (text.indexOf('Scan finished: ') === 0) {
-    return '扫描完成：' + text.substring('Scan finished: '.length)
-      .replace(' added, ', ' 个新增，')
-      .replace(' already registered, ', ' 个已登记，')
-      .replace(' migrated, ', ' 个迁移，')
-      .replace(' metadata rebuilt, ', ' 个元数据重建，')
-      .replace(' Fetched ', ' 已抓取 ')
-      .replace(' details.', ' 个详情。')
-      .replace(' Downloads access was not granted; scanned app files only.', ' 未授权访问下载目录，仅扫描应用文件。');
-  }
-  if (text.indexOf('Restore downloads failed: ') === 0) {
-    return '恢复下载项失败：' + text.substring('Restore downloads failed: '.length);
+  if (text.indexOf('ZIP import failed: ') === 0) {
+    return '导入 ZIP 包失败：' + text.substring('ZIP import failed: '.length);
   }
   if (text.indexOf('Added galleries: ') >= 0 || text.indexOf('Already registered: ') >= 0 ||
       text.indexOf('ZIP archives processed: ') >= 0 ||
@@ -838,6 +825,7 @@ const UI_STATUS_PREFIX_TRANSLATIONS: UiStatusPrefixTranslation[] = [
   { source: 'Preview page load failed: ', target: '预览页加载失败：' },
   { source: 'Queued: ', target: '已排队：' },
   { source: 'Queued ', target: '已排队 ' },
+  { source: 'Redownload queued: ', target: '已排队补下：' },
   { source: 'Rating failed: ', target: '评分失败：' },
   { source: 'Rating submitted: ', target: '评分已提交：' },
   { source: 'Reader launch failed: ', target: '启动阅读器失败：' },
@@ -983,9 +971,6 @@ function legacyUiMessage(text: string): string {
   }
   if (text === 'Import failed: not a valid EhViewer backup file') {
     return '导入失败：不是有效的 EhViewer 备份文件';
-  }
-  if (text === 'Restore download items needs an ability context') {
-    return '恢复下载项需要应用上下文';
   }
   if (text === 'Verify cloud records needs an ability context') {
     return '校验云端记录需要应用上下文';
@@ -1152,6 +1137,14 @@ function legacyUiMessage(text: string): string {
   }
   if (text === 'Tap Restore again within 5 seconds to confirm the reset') {
     return '5 秒内再点一次「恢复」以确认重置';
+  }
+  if (text.indexOf('Duplicate groups ') === 0 && text.indexOf(' · suspected ') > 0 &&
+    text.indexOf(' · marked ') > text.indexOf(' · suspected ')) {
+    const suspectedAt = text.indexOf(' · suspected ');
+    const markedAt = text.indexOf(' · marked ');
+    return '重复组 ' + text.substring(16, suspectedAt) +
+      ' · 疑似 ' + text.substring(suspectedAt + 13, markedAt) +
+      ' · 已标记 ' + text.substring(markedAt + 10);
   }
   if (text.indexOf('Duplicate groups ') === 0 && text.indexOf(' · marked ') > 0) {
     return '重复组 ' + text.substring(16, text.indexOf(' · marked ')) +
@@ -1504,6 +1497,7 @@ export function zhText(text: string): string {
      case 'Ignore certificate errors': return '忽略证书错误';
     case 'Accept self-signed HTTPS certificates': return '接受自签名 HTTPS 证书';
     case 'Optional, 5005 for HTTP, 5006 for HTTPS': return '可选，HTTP 常用 5005，HTTPS 常用 5006';
+    case 'Server URL must start with https:// or http://': return '地址需以 https:// 或 http:// 开头，粘贴带端口的地址会自动填入端口框';
     case 'Download to local': return '下载到本地';
     case 'Local': return '本地';
     case 'Downloading from cloud': return '正在从云端下载';
@@ -1586,6 +1580,12 @@ export function zhText(text: string): string {
     case 'Title and comment translation on': return '已开启标题与评论翻译';
     case 'Title and comment translation off': return '已关闭标题与评论翻译';
     case 'Translation feature': return '翻译功能';
+    case 'Moved to trash, kept 7 days': return '已移入冷冻区，保留 7 天可后悔';
+    case 'Purged expired trash': return '清掉过期冷冻目录';
+    case 'Suspected duplicates (same title after normalization)': return '疑似重复（按标题归一化）';
+    case 'Not selected by default': return '默认不选中，手动勾选才删除';
+    case 'Suspected duplicate': return '疑似重复';
+    case 'Ignore': return '忽略';
     case 'Show translation buttons on gallery lists': return '在画廊列表中显示翻译按钮';
     case 'The translation toggle is in the lower-right toolbar': return '翻译开关在右下角工具栏中';
     case 'Comic translation': return '漫画翻译';
@@ -1914,6 +1914,10 @@ export function zhText(text: string): string {
     case 'Specify tag': return '指定标签';
     case 'Specify uploader': return '指定上传者';
     case 'Search galleries': return '搜索画廊';
+    case 'Verify local titles on cloud': return '校验本地图册（云端复核）';
+    case 'Read-only audit: search every local-identified record by title on the cloud, report accuracy; changes nothing': return '只读审计：把已识别为本地的记录按标题在云端逐条搜索并报告命中率；不修改任何数据';
+    case 'Comparing image fingerprints...': return '正在比对图片指纹...';
+    case 'Marked for delete': return '已标记删除';
     case 'Search downloads': return '搜索下载';
     case 'Gallery Info': return '画廊信息';
     case 'More information': return '查看更多信息';
@@ -2012,6 +2016,7 @@ export function zhText(text: string): string {
     case 'Previews': return '预览';
     case 'No previews': return '暂无预览';
     case 'Comments': return '评论';
+    case 'All comments': return '全部评论';
     case 'See all': return '查看全部';
     case 'View all': return '查看全部';
     case 'Filter rules': return '过滤规则';
@@ -2125,7 +2130,10 @@ export function zhText(text: string): string {
     case 'Download failed': return '下载失败';
     case 'Downloaded': return '已下载';
     case 'Server removed gallery': return '服务器无存档，无法下载';
+    case 'Cloud available': return '云端可看';
     case 'Files missing': return '文件缺失';
+    case 'Pages missing': return '缺';
+    case 'Tap to re-download': return '点此补下';
     case 'Remove records only': return '仅删记录（保留文件）';
     case 'Delete download records': return '删除下载记录';
     case 'Delete local gallery': return '删除本地图册';
@@ -2139,6 +2147,8 @@ export function zhText(text: string): string {
     case 'Update download link is unavailable': return '下载链接不可用';
     case 'Clear failed': return '清理失败项';
       case 'Retry failed': return '重试全部失败';
+    case 'Redownload missing': return '补下缺页';
+    case 'No missing pages to download': return '没有需要补下的缺页';
     case 'Failed to load': return '加载失败';
     case 'failed to load': return '加载失败';
     case 'Previews unavailable': return '预览不可用';
@@ -2168,6 +2178,20 @@ export function zhText(text: string): string {
     case 'Invalid': return '无效';
     case 'Status': return '状态';
     case 'Download status': return '下载状态';
+    case 'Dock layout': return '底栏布局';
+    case 'Fixed': return '固定';
+    case 'Custom': return '自定义';
+    case 'Dock items': return '底栏项目';
+    case 'Fixed: the dock keeps the default four pages. Custom: choose which four pages stay on the dock':
+      return '固定：底栏就是默认的四个页面；自定义：自己挑哪四个留在底栏';
+    case 'Tap two items to swap them, or hold and drag to reorder. The first four sit on the dock, the rest move into More':
+      return '点两个项目互换位置，长按拖动排序；排在前四位的显示在底栏，其余的收进「更多」';
+    case 'Set Dock layout to Custom to change the dock pages':
+      return '先把上面的「底栏布局」设为「自定义」，这里才能调整';
+    case 'On the dock': return '底栏';
+    case 'In the more menu': return '更多';
+    case 'Reset to default': return '恢复默认';
+    case 'Dock layout reset to default': return '已恢复默认底栏';
     case 'Select statuses to display': return '选择要显示的下载状态';
     case 'Current status filter': return '当前状态筛选';
     case 'Sort': return '排序';
@@ -2177,8 +2201,8 @@ export function zhText(text: string): string {
     case 'Time desc': return '添加时间从新到旧';
     case 'Author asc': return '作者名称升序';
     case 'Author desc': return '作者名称降序';
-    case 'Name asc': return '标题升序';
-    case 'Name desc': return '标题降序';
+    case 'Name asc': return '名称升序（同系列相邻）';
+    case 'Name desc': return '名称降序（同系列相邻）';
     case 'Rating asc': return '评分从低到高';
     case 'Rating desc': return '评分从高到低';
     case 'Size asc': return '文件大小从小到大';
@@ -2187,6 +2211,10 @@ export function zhText(text: string): string {
       return '作者排序使用 artist 标签；没有作者信息的条目排在末尾。';
     case 'Selected': return '已选择';
     case 'Clear saved log': return '清空已保存日志';
+    case 'Background keep-alive': return '后台保活';
+    case 'Why the app reloads after staying in background, and how to reduce it':
+      return '应用挂后台后被回收重载的原因与缓解办法';
+    case 'How to': return '查看';
     case 'Saved diagnostic logs will be deleted. This cannot be undone.':
       return '已保存的诊断日志将被删除，且无法恢复。';
     case 'Clear': return '清空';
@@ -2291,6 +2319,11 @@ export function zhText(text: string): string {
     case 'End': return '末尾';
     case 'Not set': return '未设置';
     case 'App files': return '应用文件';
+    case 'Hide from gallery': return '图册不进相册';
+    case 'Got it': return '知道了';
+    case 'New downloads will not appear in the system album. Galleries already in the album are not affected.':
+      return '新下载的图册不会再出现在相册里。已经在相册中的图册不受影响。';
+    case 'Downloaded galleries are not shown in the system album': return '下载的图册不在系统相册中显示';
     case 'Small': return '小';
     case 'Medium': return '中';
     case 'Large': return '大';
@@ -2518,11 +2551,11 @@ export function zhText(text: string): string {
     case 'Network timeout for image tasks': return '图片任务的网络超时时间';
     case 'Download order ascending': return '按升序下载';
     case 'Store pages in ascending page order': return '按页码升序保存';
-    case 'Restore download items': return '恢复下载项';
-    case 'Scan local galleries': return '扫描本地图册';
-    case 'Scan download folder': return '扫描下载目录';
-    case 'Register what is already on disk without contacting the server and unpack downloaded ZIP archives; for cloud matching use Import local folder':
-      return '只把磁盘上已有的目录登记进来、并解包已下载的压缩包，不联网；要补云端身份请用「导入本地文件夹」';
+    case 'Import ZIP archives': return '导入 ZIP 包';
+    case 'Unpack EhViewer_downloads ZIP archives placed next to the download folder, or pick any folder of ZIP archives; for disk registration use the download page scan':
+      return '解包放在下载目录上一级的 EhViewer_downloads 压缩包，也可手动选任意文件夹扫描其中的压缩包；磁盘登记请用下载页扫描';
+    case 'No ZIP archives found': return '未发现 ZIP 包';
+    case 'Select folder': return '选择文件夹';
     case 'Add galleries found in the download folder to this list; existing records are left untouched':
       return '把下载目录里尚未登记的图册加入下载列表，已有记录不受影响';
     case 'Import local folder': return '导入本地文件夹';
@@ -2544,10 +2577,7 @@ export function zhText(text: string): string {
     case 'skipped': return '跳过';
     case 'no identity': return '无标识';
     case 'Added': return '新增';
-    case 'Migrated': return '迁移';
     case 'Total size': return '合计';
-    case 'Scan finished': return '扫描完成';
-    case 'Already registered': return '已登记';
     case 'Folders found': return '识别目录';
     case 'Matched on server': return '服务器匹配';
     case 'Kept as local': return '本地保留';
@@ -2626,6 +2656,11 @@ export function zhText(text: string): string {
     case 'Keep': return '保留';
     case 'Delete': return '删除';
     case 'Delete marked': return '删除标记项';
+    case 'Delete marked items?': return '删除这些标记项？';
+    case 'This removes the gallery records and their local files. It cannot be undone.':
+      return '将从本机彻底删除这些图册的记录和文件，删除后无法恢复。';
+    case 'Do not ask again': return '以后不再提示';
+    case 'Cancel': return '取消';
     case 'Close': return '关闭';
     case 'Deduped: removed ': return '查重完成：已删除 ';
     case 'Sign in to rate': return '登录后才能评分';
@@ -2695,6 +2730,8 @@ export function zhText(text: string): string {
     case 'Save the local app log to a text file': return '将本地应用日志保存为文本文件';
     case 'Log saved to': return '日志已保存到';
     case 'Export saved': return '导出成功';
+    case 'Detected Chinese page, translation skipped': return '检测到中文页面，本页跳过翻译';
+    case 'Backup note: login session and remote storage password are not included; sign in and re-enter the password after restore': return '备份不含登录会话与远程存储密码，恢复后需重新登录并重输密码';
     case 'Export write failed': return '导出写入失败';
     case 'Cleaned': return '已清理';
     case 'duplicate folders': return '个重复目录';

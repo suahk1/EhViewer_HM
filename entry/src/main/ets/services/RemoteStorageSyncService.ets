@@ -1676,6 +1676,10 @@ export class RemoteStorageSyncService {
           try {
             fs.rmdirSync(plan[i].localDir);
           } catch (error) {
+            // rmdirSync 失败不再静默：目录被占用或权限异常时至少留下线索，
+            // 否则用户既看不到清理结果也无法排查。
+            logRemoteStorageWarn('local dir cleanup failed dir=' + plan[i].localDir +
+              ' error=' + String(error));
           }
         }
       }

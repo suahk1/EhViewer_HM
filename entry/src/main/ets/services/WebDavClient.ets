@@ -1,10 +1,12 @@
 import { http } from '@kit.NetworkKit';
 import { util } from '@kit.ArkTS';
+import { acquireHttpRequest, retireHttpRequest } from './HttpRequestLifecycle';
 import { RemoteStorageProfile } from './RemoteStorageProfiles';
 import { logRemoteStorageError, logRemoteStorageInfo, logRemoteStorageWarn } from './RemoteStorageLog';
 import {
   RemoteStorageListEntry,
   isRedirectStatus,
+  isSameOriginOrUpgrade,
   normalizeRemoteStorageBasePath,
   normalizeRemoteStorageUrl,
   parseWebDavMultiStatus,
@@ -362,12 +364,12 @@ export class WebDavClient {
     options: http.HttpRequestOptions): Promise<WebDavRedirectResult> {
     let currentUrl = url;
     for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
-      const request = http.createHttp();
+      const request = acquireHttpRequest();
       let response: http.HttpResponse;
       try {
         response = await request.request(currentUrl, options);
       } finally {
-        request.destroy();
+        retireHttpRequest(request);
       }
       const statusCode = Number(response.responseCode);
       if (!isRedirectStatus(statusCode)) {
@@ -376,6 +378,12 @@ export class WebDavClient {
       const nextUrl = resolveRedirectUrl(currentUrl, responseHeaderValue(response.header, 'Location'));
       if (nextUrl.length === 0 || nextUrl === currentUrl) {
         return { response: response, url: currentUrl };
+      }
+      // 凭据保护：Basic 认证随请求头一起走，降级到 http 或跳到别的主机都会把
+      // 用户名密码送出去，这里直接拒绝跟随，让上层按失败提示用户。
+      if (!isSameOriginOrUpgrade(currentUrl, nextUrl)) {
+        logRemoteStorageWarn('redirect blocked ' + statusCode.toString() + ' ' + currentUrl + ' -> ' + nextUrl);
+        throw new Error('Remote connection failed: redirect to another server or plain HTTP was blocked');
       }
       logRemoteStorageInfo('redirect ' + statusCode.toString() + ' ' + currentUrl + ' -> ' + nextUrl);
       currentUrl = nextUrl;

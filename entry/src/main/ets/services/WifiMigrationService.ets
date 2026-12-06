@@ -1126,11 +1126,9 @@ function createTransferPlan(context: common.UIAbilityContext, selectedKinds: Wif
   if (containsDataKind(kinds, WifiMigrationDataKind.Settings)) {
     metadata.settings = appSettingsStore.getTransferEntries();
     itemCount += metadata.settings.length;
-    const cookies = ehCookieStore.getTransferCookieHeader();
-    if (cookies.length > 0) {
-      metadata.cookies = cookies;
-      itemCount++;
-    }
+    // 登录 cookie 不再随迁移传输：P2P 通道无加密也无认证，同一时刻能与本机
+    // 配对的设备都可能拿到登录态。新设备迁移后重新登录一次即可。
+    // 接收端保留对旧版本迁移包的兼容（对方仍可能发来 cookies）。
   }
   if (containsDataKind(kinds, WifiMigrationDataKind.Progress)) {
     metadata.readingProgress = ehHistoryStore.getReadingProgressBackupItems();

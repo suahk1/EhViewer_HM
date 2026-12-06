@@ -9,6 +9,7 @@ import {
 } from '../model/ReaderTranslationModels';
 import { parseGalleryPageUrl } from './GalleryPageParser';
 import { appSettingsStore } from './AppSettingsStore';
+import { appLog } from './AppLogService';
 import {
   ensureDirectory,
   exists,
@@ -72,7 +73,6 @@ export interface RestoredDownloadGallery {
   fileSize: number;
   finished: number;
   total: number;
-  migrated?: boolean;
 }
 
 export interface DownloadDirectoryScanResult {
@@ -129,6 +129,62 @@ const LOCAL_DIR_PREFIX_MIN: number = 40;
 const ANDROID_SPIDER_INFO_FILENAME: string = '.ehviewer';
 const OHOS_METADATA_FILENAME: string = '.ehviewer.json';
 
+// F-176：下载根目录索引缓存。存在性判定在渲染热路径上（每行一次），
+// 不能每次都 listFileSync 整个根目录，所以按根缓存「目录名 + gid 映射」。
+// 目录被增删（扫描/对账/下载完成/删除记录）后调 invalidateDownloadRootIndex 立刻失效。
+const ROOT_INDEX_TTL_MS: number = 20000;
+
+interface DownloadRootIndex {
+  root: string;
+  names: string[];
+  byGid: Map<number, string>;
+  builtAt: number;
+}
+
+const downloadRootIndexCache: Map<string, DownloadRootIndex> = new Map<string, DownloadRootIndex>();
+
+export function invalidateDownloadRootIndex(): void {
+  downloadRootIndexCache.clear();
+}
+
+function directoryGidFromName(name: string): number {
+  const match = /^(\d{4,})[-_\s]/.exec(name);
+  if (match === null) {
+    return 0;
+  }
+  const gid = Number.parseInt(match[1], 10);
+  return Number.isNaN(gid) ? 0 : gid;
+}
+
+function downloadRootIndex(root: string): DownloadRootIndex {
+  const now = Date.now();
+  const cached = downloadRootIndexCache.get(root);
+  if (cached !== undefined && now - cached.builtAt < ROOT_INDEX_TTL_MS) {
+    return cached;
+  }
+  const index: DownloadRootIndex = { root: root, names: [], byGid: new Map<number, string>(), builtAt: now };
+  try {
+    if (isDirectory(root)) {
+      const names = fs.listFileSync(root);
+      index.names = names;
+      for (let i = 0; i < names.length; i++) {
+        const name = names[i];
+        if (name.startsWith('.')) {
+          continue;
+        }
+        const gid = directoryGidFromName(name);
+        if (gid <= 0 || index.byGid.has(gid)) {
+          continue;
+        }
+        index.byGid.set(gid, root + '/' + name);
+      }
+    }
+  } catch (error) {
+  }
+  downloadRootIndexCache.set(root, index);
+  return index;
+}
+
 export class EhDownloadFileStore {
   appDownloadRoot(context: common.UIAbilityContext): string {
     return context.filesDir + '/downloads';
@@ -141,18 +197,53 @@ export class EhDownloadFileStore {
     return this.appDownloadRoot(context);
   }
 
+  // 让公共下载目录不被系统相册收录。
+  // 私有目录（应用沙箱）本来就不进媒体库，这里只处理公共路径。
+  // 用 .nomedia 标记：安卓与鸿蒙的媒体扫描都会跳过含该文件的目录。
+  // 已入库的旧图不会被自动清出相册，需要用户重下或手动处理，这点在设置里说明。
+  ensureGalleryHidden(root: string): void {
+    if (root.indexOf('/storage/') !== 0) {
+      return;
+    }
+    // 保险：只允许写进我们自己的图册目录。
+    // 如果把 .nomedia 写到 Download / DCIM / Pictures 的根或其上级，
+    // 整个目录都会退出相册扫描——用户的相机照片、微信图片会一起消失。
+    // 这里只认两个名字，其它路径一律不动。
+    const base = pathBaseName(root).toLowerCase();
+    if (base !== 'com.ifsm.ehviewer' && base !== 'ehviewer') {
+      return;
+    }
+    const marker = root + '/.nomedia';
+    const enabled = appSettingsStore.getValue('hide_download_from_gallery', 'On') !== 'Off';
+    try {
+      if (enabled) {
+        if (!exists(marker)) {
+          writeTextFile(marker, '');
+        }
+      } else if (exists(marker)) {
+        removeFileQuietly(marker);
+      }
+    } catch (_markerError) {
+      // 标记写失败不影响下载本身，只是相册里会看到图
+    }
+  }
+
   publicDownloadRoot(_context: common.UIAbilityContext): string {
     const pickedRoot = appSettingsStore.getValue('download_public_root_path', '');
     if (pickedRoot.length > 0) {
       const normalized = normalizePublicDownloadRoot(pickedRoot);
+      let root = normalized;
       if (normalized !== pickedRoot) {
         if (migrateDuplicatePublicDownloadRoot(pickedRoot, normalized)) {
           appSettingsStore.setValue('download_public_root_path', normalized);
-          return normalized;
+        } else {
+          root = pickedRoot;
         }
-        return pickedRoot;
       }
-      return normalized;
+      // 公共目录是媒体库的扫描范围，统一在这里写 .nomedia，
+      // 所有取公共下载根的路径（下载、拷贝导入、归档）都能覆盖到。
+      this.ensureGalleryHidden(root);
+      return root;
     }
     throw new Error('Download directory access needs picker selection');
   }
@@ -175,7 +266,9 @@ export class EhDownloadFileStore {
 
   canUseLocation(context: common.UIAbilityContext, location: string): boolean {
     try {
-      ensureDirectory(this.rootForLocation(context, location));
+      const root = this.rootForLocation(context, location);
+      ensureDirectory(root);
+      this.ensureGalleryHidden(root);
       return true;
     } catch (error) {
       return false;
@@ -298,7 +391,28 @@ export class EhDownloadFileStore {
         return byPages;
       }
     }
-    return this.findGalleryDirectoryByGid(context, gallery.gid);
+    const byGid = this.findGalleryDirectoryByGid(context, gallery.gid);
+    if (byGid.length > 0) {
+      return byGid;
+    }
+    // F-265：文件可能在「另一侧」根目录（改过下载位置、换机迁移后设置与实际目录不一致）。
+    // 存在性判定早就双根查找（resolveLocalDirectoryFast），阅读器取图只查单根，
+    // 结果就是「列表显示已下载、点阅读一直转圈」。
+    try {
+      const primary = normalizeDownloadLocation(appSettingsStore.getValue('download_location',
+        DOWNLOAD_LOCATION_APP_FILES));
+      const altLocation = primary === DOWNLOAD_LOCATION_DOWNLOADS ?
+        DOWNLOAD_LOCATION_APP_FILES : DOWNLOAD_LOCATION_DOWNLOADS;
+      const altRoot = this.rootForLocation(context, altLocation);
+      if (altRoot.length > 0 && altRoot !== this.downloadRoot(context)) {
+        const altHit = this.findGalleryDirectoryInRoot(altRoot, gallery.gid, gallery.title);
+        if (altHit.length > 0) {
+          return altHit;
+        }
+      }
+    } catch (error) {
+    }
+    return '';
   }
 
   // 记录标题和磁盘目录名只差一个分卷后缀（"…2"）这类情况：标题前 40 字相同、页数在 15% 容差内、
@@ -351,6 +465,36 @@ export class EhDownloadFileStore {
         if (directoryNameMatches(name, target)) {
           return root + '/' + name;
         }
+      }
+    } catch (error) {
+    }
+    return '';
+  }
+
+  // 带 gid 校验的标题兜底：同一套图在站上有多个 gid（重传、换语言版本），标题逐字相同。
+  // 换机导入时记录没有 archiveUri，只按标题认领会绑到另一本的目录上——列表显示已下载、
+  // 点开是别人的图、删除时还会把别人的目录删掉。目录名自带 gid 前缀时以它为准。
+  private findGalleryDirectoryByTitleForGid(context: common.UIAbilityContext, gid: number, title: string): string {
+    const target = sanitizePathSegment(title);
+    if (target.length === 0) {
+      return '';
+    }
+    const root = this.downloadRoot(context);
+    try {
+      const names = fs.listFileSync(root);
+      for (let i = 0; i < names.length; i++) {
+        const name = names[i];
+        if (!directoryNameMatches(name, target)) {
+          continue;
+        }
+        const prefixed = leadingGidOf(name);
+        if (gid > 0 && prefixed > 0 && prefixed !== gid) {
+          continue;
+        }
+        if (!isDirectory(root + '/' + name)) {
+          continue;
+        }
+        return root + '/' + name;
       }
     } catch (error) {
     }
@@ -436,7 +580,7 @@ export class EhDownloadFileStore {
       if (byIdentityGid.length > 0) {
         return byIdentityGid;
       }
-      const byIdentityTitle = this.findGalleryDirectoryByTitle(context, title);
+      const byIdentityTitle = this.findGalleryDirectoryByTitleForGid(context, gid, title);
       if (byIdentityTitle.length > 0) {
         return byIdentityTitle;
       }
@@ -452,7 +596,7 @@ export class EhDownloadFileStore {
     if (byGid.length > 0) {
       return byGid;
     }
-    const byTitle = this.findGalleryDirectoryByTitle(context, title);
+    const byTitle = this.findGalleryDirectoryByTitleForGid(context, gid, title);
     if (byTitle.length > 0) {
       return byTitle;
     }
@@ -465,6 +609,65 @@ export class EhDownloadFileStore {
       const altHit = this.findGalleryDirectoryInRoot(altRoot, gid, title);
       if (altHit.length > 0) {
         return altHit;
+      }
+    }
+    return '';
+  }
+
+  // F-176：存在性判定专用解析（渲染热路径）。与 resolveGalleryDirectory 的区别是
+  // 只读缓存的目录名索引，不为每条记录重建 listFileSync。换机/迁移后 archiveUri
+  // 为空是常态（导出时被剥掉），判定必须回到下载根按 gid/标题解析，
+  // 否则整批「目录就在硬盘上」的记录会被判成文件缺失。
+  resolveLocalDirectoryFast(context: common.UIAbilityContext, gid: number, title: string,
+    archiveUri: string): string {
+    if (archiveUri.length > 0) {
+      try {
+        if (fs.accessSync(archiveUri)) {
+          return archiveUri;
+        }
+      } catch (error) {
+      }
+    }
+    const roots: string[] = [];
+    const primary = this.downloadRoot(context);
+    if (primary.length > 0) {
+      roots.push(primary);
+    }
+    try {
+      const location = normalizeDownloadLocation(appSettingsStore.getValue('download_location',
+        DOWNLOAD_LOCATION_APP_FILES));
+      const altLocation = location === DOWNLOAD_LOCATION_DOWNLOADS ?
+        DOWNLOAD_LOCATION_APP_FILES : DOWNLOAD_LOCATION_DOWNLOADS;
+      const altRoot = this.rootForLocation(context, altLocation);
+      if (altRoot.length > 0 && roots.indexOf(altRoot) < 0) {
+        roots.push(altRoot);
+      }
+    } catch (error) {
+    }
+    for (let i = 0; i < roots.length; i++) {
+      const index = downloadRootIndex(roots[i]);
+      if (gid > 0) {
+        const hit = index.byGid.get(gid);
+        if (hit !== undefined && isDirectory(hit)) {
+          return hit;
+        }
+      }
+      const target = sanitizePathSegment(title);
+      if (target.length === 0) {
+        continue;
+      }
+      for (let n = 0; n < index.names.length; n++) {
+        const name = index.names[n];
+        if (name.startsWith('.')) {
+          continue;
+        }
+        if (!directoryNameMatches(name, target)) {
+          continue;
+        }
+        const path = roots[i] + '/' + name;
+        if (isDirectory(path)) {
+          return path;
+        }
       }
     }
     return '';
@@ -494,11 +697,17 @@ export class EhDownloadFileStore {
       const target = sanitizePathSegment(title);
       if (target.length > 0) {
         for (let i = 0; i < names.length; i++) {
-          if (directoryNameMatches(names[i], target)) {
-            const path = root + '/' + names[i];
-            if (isDirectory(path)) {
-              return path;
-            }
+          if (!directoryNameMatches(names[i], target)) {
+            continue;
+          }
+          // 同一标题的另一本（gid 不同）不能认领，否则读的是别人的图。
+          const prefixed = leadingGidOf(names[i]);
+          if (gid > 0 && prefixed > 0 && prefixed !== gid) {
+            continue;
+          }
+          const path = root + '/' + names[i];
+          if (isDirectory(path)) {
+            return path;
           }
         }
       }
@@ -737,7 +946,8 @@ export class EhDownloadFileStore {
     downloadDirectory: string = ''): string {
     const directory = downloadDirectory.length > 0 && isDirectory(downloadDirectory) ?
       downloadDirectory : this.downloadedGalleryDirectory(context, gallery);
-    return this.findPageImageInDirectory(directory, index, gallery.token.length === 0);
+    const path = this.findPageImageInDirectory(directory, index, gallery.token.length === 0);
+    return path;
   }
 
   // 按文件名页号建「页号→路径」映射：同页双格式（重下载残留 jpg+webp 并存）时
@@ -881,7 +1091,7 @@ export class EhDownloadFileStore {
   }
 
   inspectRestoredGalleryDirectory(directory: string): RestoredDownloadGallery | null {
-    return restoredItemFromDirectory(directory, false, '');
+    return restoredItemFromDirectory(directory, '');
   }
 
   importGalleryDirectory(context: common.UIAbilityContext, source: string, gallery: GalleryInfo): string {
@@ -935,6 +1145,20 @@ export class EhDownloadFileStore {
     return removeDirectoryTree(this.downloadedGalleryDirectory(context, gallery));
   }
 
+  // 封面缩略图放在 files/local_thumbs，不在图册目录内，删目录碰不到它。
+  // 删记录时必须单独删，否则每删一本都在沙箱里留一张孤儿图（查重删除后实测残留）。
+  removeLocalThumbnail(context: common.UIAbilityContext, gallery: GalleryInfo): void {
+    const thumb: string = gallery.thumb ?? '';
+    if (thumb.length === 0 || thumb.charAt(0) !== '/') {
+      return;
+    }
+    const root: string = context.filesDir + '/local_thumbs';
+    if (thumb.indexOf(root + '/') !== 0) {
+      return;
+    }
+    removeFileQuietly(thumb);
+  }
+
   scanRedundantDirectories(context: common.UIAbilityContext, keepGids: number[]): DownloadDirectoryScanResult {
     return scanRedundantDownloadDirectories(this.downloadRoot(context), keepGids, false);
   }
@@ -974,6 +1198,74 @@ export class EhDownloadFileStore {
   cleanRedundantDirectories(context: common.UIAbilityContext, keepGids: number[],
     keepNames: string[] = []): DownloadDirectoryScanResult {
     return scanRedundantDownloadDirectories(this.downloadRoot(context), keepGids, true, keepNames);
+  }
+
+  // F-170（用户定稿）：孤儿目录冷冻区——不再直接删除，rename 到 downloads 根下
+  // .trash/（同分区 rename，瞬时完成），保留 7 天供后悔；过期在下次清理时真删。
+  // 每个被冷冻的目录都写日志，清单在设置页确认弹窗里给用户看过。
+  moveRedundantDirectoriesToTrash(context: common.UIAbilityContext, keepGids: number[],
+    keepNames: string[] = []): DownloadDirectoryScanResult {
+    const root = this.downloadRoot(context);
+    const scan = scanRedundantDownloadDirectories(root, keepGids, false, keepNames);
+    if (scan.directories === 0) {
+      return scan;
+    }
+    const trashRoot = root + '/.trash';
+    try {
+      if (!fs.accessSync(trashRoot)) {
+        fs.mkdirSync(trashRoot);
+      }
+    } catch (_error) {
+      // 已存在或创建失败都继续：失败时冷冻退化为跳过（数据不动，安全优先）。
+    }
+    const names = fs.listFileSync(root);
+    const moved: DownloadDirectoryScanResult = { directories: 0, files: 0, bytes: 0 };
+    for (let i = 0; i < names.length; i++) {
+      const directory = root + '/' + names[i];
+      const restoredGallery = readRestoredGallery(directory, names[i]);
+      if (restoredGallery === null || restoredGallery.gallery.gid <= 0 ||
+        containsNumber(keepGids, restoredGallery.gallery.gid) || containsName(keepNames, names[i]) ||
+        names[i] === '.trash') {
+        continue;
+      }
+      const target = trashRoot + '/' + Date.now().toString() + '_' + names[i];
+      try {
+        fs.renameSync(directory, target);
+        moved.directories++;
+        moved.files += scanDirectoryTree(target).files;
+        appLog.info(context, 'CleanRedundancy', 'moved to trash: ' + names[i]);
+      } catch (moveError) {
+        appLog.warn(context, 'CleanRedundancy', 'move failed: ' + names[i] + ' err=' + String(moveError));
+      }
+    }
+    return moved;
+  }
+
+  // 冷冻区过期清理（默认 7 天）：上次冷冻的目录到期后真删。
+  purgeExpiredTrash(context: common.UIAbilityContext, maxAgeDays: number = 7): number {
+    const trashRoot = this.downloadRoot(context) + '/.trash';
+    let purged = 0;
+    try {
+      if (!fs.accessSync(trashRoot)) {
+        return 0;
+      }
+      const names = fs.listFileSync(trashRoot);
+      const cutoff = Date.now() - maxAgeDays * 24 * 60 * 60 * 1000;
+      for (let i = 0; i < names.length; i++) {
+        const dir = trashRoot + '/' + names[i];
+        try {
+          const stat = fs.statSync(dir);
+          if (stat.mtime !== undefined && stat.mtime < cutoff) {
+            removeDirectoryTree(dir);
+            purged++;
+            appLog.info(context, 'CleanRedundancy', 'purged expired trash: ' + names[i]);
+          }
+        } catch (_error) {
+        }
+      }
+    } catch (_error) {
+    }
+    return purged;
   }
 
   directorySizeByPath(directory: string): number {
@@ -1109,7 +1401,7 @@ export class EhDownloadFileStore {
       return restored;
     }
     for (let i = 0; i < names.length; i++) {
-      const item = await restoredItemFromDirectoryAsync(root + '/' + names[i], false, '');
+      const item = await restoredItemFromDirectoryAsync(root + '/' + names[i], '');
       if (item !== null) {
         restored.push(item);
       }
@@ -1123,7 +1415,7 @@ export class EhDownloadFileStore {
 // ---- B-01 P0-1：整条扫描链进 taskpool ----
 // restoredItemFromDirectory 原是类方法，但内部只依赖模块级纯函数（readRestoredGallery /
 // directoryStatsSinglePass / pathBaseName），抽成模块级后 worker 才能引用。
-function restoredItemFromDirectory(directory: string, migrated: boolean,
+function restoredItemFromDirectory(directory: string,
   sourceDirectory: string): RestoredDownloadGallery | null {
   const restoredGallery = readRestoredGallery(directory, pathBaseName(directory));
   if (restoredGallery === null) {
@@ -1139,8 +1431,7 @@ function restoredItemFromDirectory(directory: string, migrated: boolean,
     sourceDirectory: sourceDirectory.length > 0 ? sourceDirectory : undefined,
     fileSize: stats.bytes,
     finished: stats.images,
-    total: Math.max(0, restoredGallery.total),
-    migrated: migrated
+    total: Math.max(0, restoredGallery.total)
   };
 }
 
@@ -1526,7 +1817,7 @@ async function readRestoredGalleryFullAsync(directory: string,
   };
 }
 
-async function restoredItemFromDirectoryAsync(directory: string, migrated: boolean,
+async function restoredItemFromDirectoryAsync(directory: string,
   sourceDirectory: string): Promise<RestoredDownloadGallery | null> {
   const restoredGallery = await readRestoredGalleryFullAsync(directory, pathBaseName(directory));
   if (restoredGallery === null) {
@@ -1539,8 +1830,7 @@ async function restoredItemFromDirectoryAsync(directory: string, migrated: boole
     sourceDirectory: sourceDirectory.length > 0 ? sourceDirectory : undefined,
     fileSize: stats.bytes,
     finished: stats.images,
-    total: Math.max(0, restoredGallery.total),
-    migrated: migrated
+    total: Math.max(0, restoredGallery.total)
   };
 }
 
@@ -2063,12 +2353,28 @@ function sanitizePathSegment(value: string): string {
   if (result.length > 120) {
     result = result.substring(0, 120).trim();
   }
+  // F-188：目录名不能以句号/空格结尾。设备文件系统允许，但 Windows 会把末尾的
+  // '.' 去掉，跨设备拷贝时目录名就对不上（实测 真机A 备份有 3 个目录中招）。
+  result = result.replace(/[.\s]+$/, '');
+  if (result.length === 0) {
+    result = 'gallery';
+  }
   return result;
 }
 
 // 下载根下的目录名常带 "2687378-" 这样的真实 gid 前缀。
 function stripLeadingGid(name: string): string {
   return name.replace(/^\d{4,}[-_\s]+/, '');
+}
+
+// 目录名开头的 gid（"4223710-标题"）；没有前缀的旧目录返回 0。
+function leadingGidOf(name: string): number {
+  const matched = /^(\d{4,})[-_\s]/.exec(name);
+  if (matched === null) {
+    return 0;
+  }
+  const value = Number.parseInt(matched[1], 10);
+  return Number.isNaN(value) ? 0 : value;
 }
 
 // 长标题在 sanitizePathSegment 里被截到 120 字符，目录名与记录里的标题

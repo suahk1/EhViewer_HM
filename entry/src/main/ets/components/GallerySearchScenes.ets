@@ -1575,6 +1575,8 @@ export struct ActionBubble {
   @Prop checked: boolean = false;
   @Prop side: string = FLOATING_ACTION_SIDE_RIGHT;
   @Prop showLabel: boolean = false;
+  // F-142：右上角数字角标（下载页选中数）——空串不渲染。
+  @Prop badgeText: string = '';
   @StorageProp(THEME_REVISION_KEY) themeRevision: number = 0;
   primary: boolean = false;
   directTap: boolean = true;
@@ -1630,6 +1632,24 @@ export struct ActionBubble {
         // （F-118 用户实测）。改用主题色，浅色/深色玻璃上都醒目。
         .fontColor([this.isEnabled ?
           (this.checked ? themePrimaryColor() : floatingActionForeground()) : themeInactiveActionText()])
+
+      if (this.badgeText.length > 0) {
+        // 选中数角标：常驻在主钮右上角，勾选状态一目了然（F-142 用户要求）。
+        Text(this.badgeText)
+          .fontSize(11)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(themeOnPrimaryText())
+          .maxLines(1)
+          .minFontSize(8)
+          .maxFontSize(11)
+          .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+          .borderRadius(uiRadius(9))
+          .backgroundColor(themePrimaryColor())
+          .border({ width: 1.5, color: themeSurface() })
+          .constraintSize({ maxWidth: this.buttonSize() * 0.86 })
+          .position({ x: this.buttonSize() - 14, y: -6 })
+          .hitTestBehavior(HitTestMode.None)
+      }
 
       if (this.glowOpacity > 0.01) {
         Column()

@@ -16,28 +16,17 @@ export struct CommentComposer {
   @State focused: boolean = false;
   @StorageProp(BOTTOM_AVOID_HEIGHT_KEY) bottomAvoidHeight: number = 0;
 
+  // F-154 合并后（用户定稿）：进评论页先安静看评论，点输入框才聚焦弹键盘——
+  // 不再主动 requestFocus。输入框在页面底部（普通 Column 布局 + 系统键盘避让
+  // RESIZE），聚焦后整页上推、输入框落在键盘上方，不存在浮层那套竞态。
   onDraftChange: (value: string) => void = (_value: string) => {};
   onPost: () => void = () => {};
-
-  // defaultFocus 只在组件首次挂载时生效，页面切换复用时就不灵了（实测 focused 仍为 false）。
-  // 这里在每次出现时主动请求一次焦点，保证从「写评论」进来就能直接打字。
-  aboutToAppear(): void {
-    setTimeout(() => {
-      try {
-        this.getUIContext().getFocusController().requestFocus('comment-draft');
-      } catch (_error) {
-      }
-    }, 120);
-  }
 
   build() {
     Column({ space: 6 }) {
       Row({ space: 8 }) {
         TextArea({ text: this.draft, placeholder: uiText('Write a comment...') })
           .id('comment-draft')
-          // 从「写评论」进来就是要写，直接给焦点；之前没有这一行，进页面后
-          // 必须手动点一下输入框才弹键盘（实测 focused=false）。
-          .defaultFocus(true)
           .layoutWeight(1)
           .height('auto')
           .minLines(1)

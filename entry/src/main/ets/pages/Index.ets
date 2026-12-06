@@ -32,6 +32,7 @@ import {
 } from '../services/DistributedContinuationService';
 import { AppToastHost, EhDrawer } from '../components/NavigationComponents';
 import { RemoteSyncDetailOverlay } from '../components/RemoteSyncDetailOverlay';
+import { bumpDockRevision, dockItemKeys } from '../services/DockLayoutStore';
 import { REMOTE_SYNC_DETAIL_VISIBLE_KEY } from '../services/RemoteStorageSyncService';
 import { ConfirmActionOverlay } from '../components/ConfirmActionOverlay';
 import { FloatingDock, DockMoreMenu, APP_DOCK_BAR_HEIGHT, DOCK_MORE_MENU_HEIGHT,
@@ -76,6 +77,8 @@ import {
   ROUTE_RESET_REVISION_KEY,
   getAbilityContext,
   launchRouteFromSetting,
+  LIST_SCROLL_COMMAND_KEY,
+  LIST_SCROLL_COMMAND_REVISION_KEY,
   runActiveBackHandler,
   uiStatusText,
   uiText,
@@ -83,6 +86,9 @@ import {
   APP_TOAST_DURATION_KEY,
   APP_TOAST_REVISION_KEY,
 } from '../shared/AppRuntime';
+import { pendingDebugAction } from '../shared/AppRuntime';
+import { DEDUPE_GROUPS_GIDS_KEY, DEDUPE_PANEL_VISIBLE_KEY } from '../shared/AppRuntime';
+import { galleryListSnapshotStore } from '../services/GalleryListSnapshotStore';
 import {
   themePageBackground,
   themePrimaryText,
@@ -138,6 +144,8 @@ struct Index {
   @State drawerOverlayOpacity: number = 0;
   @State settingsReady: boolean = false;
   @State routeResetVersion: number = 0;
+  // 底栏顺序：设置里改完回到页面时由 setRootRoute 刷新，驱动底坞立即重排。
+  @State dockEntryKeys: string[] = dockItemKeys();
   @State updateDialogVisible: boolean = false;
   @State updateCurrentVersion: string = '';
   @State updateRelease: ReleaseInfo | null = null;
@@ -284,15 +292,22 @@ struct Index {
   }
 
   aboutToAppear(): void {
+    // F-144：带 debug_action 启动时强制进设置路由——SettingsScene 挂载后消费动作。
+    if (pendingDebugAction.value.length > 0) {
+      this.activeRoute = GalleryRoute.Settings;
+    }
     applyAppChromeImmersiveMode();
     this.syncWindowAvoidArea();
     this.restoreRootRoute();
+
     this.applyContinuationRouteIfPresent();
     const context = getAbilityContext();
     if (context === undefined) {
       this.setRootRoute(GalleryRoute.Home);
       return;
     }
+    // F-194：先把列表快照读进内存，场景首次挂载才能命中（不阻塞渲染）。
+    galleryListSnapshotStore.ensureLoaded(context).catch(() => {});
     ehSpiderInfoStore.load(context).catch(() => {});
     ehDownloadStore.load(context).catch(() => {});
     ehHistoryStore.load(context).catch(() => {});
@@ -301,11 +316,25 @@ struct Index {
       ehTagTranslationStore.preload(context).catch(() => {});
       this.settingsReady = true;
       this.loadSessionRoute(context);
+      if (pendingDebugAction.value === 'scan_local' || pendingDebugAction.value === 'rematch_local') {
+        this.setRootRoute(GalleryRoute.Downloads);
+        this.selectRoute(GalleryRoute.Downloads);
+      } else if (pendingDebugAction.value.length > 0) {
+        this.setRootRoute(GalleryRoute.Settings);
+        this.selectRoute(GalleryRoute.Settings);
+      }
       // 接手自维护后暂时关闭启动自动更新检查（不再弹"发现新版本"），恢复时取消注释即可。
       // this.checkForUpdatesOnStartup();
     }).catch(() => {
       this.settingsReady = true;
       this.loadSessionRoute(context);
+      if (pendingDebugAction.value === 'scan_local' || pendingDebugAction.value === 'rematch_local') {
+        this.setRootRoute(GalleryRoute.Downloads);
+        this.selectRoute(GalleryRoute.Downloads);
+      } else if (pendingDebugAction.value.length > 0) {
+        this.setRootRoute(GalleryRoute.Settings);
+        this.selectRoute(GalleryRoute.Settings);
+      }
       // 接手自维护后暂时关闭启动自动更新检查（不再弹"发现新版本"），恢复时取消注释即可。
       // this.checkForUpdatesOnStartup();
     });
@@ -575,9 +604,14 @@ struct Index {
   private applyInitialRoute(): void {
     if (rootNavigationCache.initialized) {
       this.restoreRootRoute();
-      return;
+    } else {
+      this.setRootRoute(this.routeAfterSignIn());
     }
-    this.setRootRoute(this.routeAfterSignIn());
+    // F-192：设置页不是常驻目的地。上次停在设置（多半是调试动作留下的）时，
+    // 正常启动一律按「启动页」设置落地，否则每次打开都在设置界面。
+    if (pendingDebugAction.value.length === 0 && this.activeRoute === GalleryRoute.Settings) {
+      this.setRootRoute(this.routeAfterSignIn());
+    }
   }
 
   private routeAfterSignIn(): GalleryRoute {
@@ -595,6 +629,18 @@ struct Index {
     this.closeDrawer();
   }
 
+  // 点当前页的 dock 项（底栏或右箭头菜单）：场景停在详情/弹层时先退回列表且保留位置，
+  // 已在列表根部时刷新第一页并回顶。层次判断交给各场景自己，页面只负责发信号。
+  private reselectCurrentRoute(): void {
+    AppStorage.setOrCreate<string>(LIST_SCROLL_COMMAND_KEY, 'reselect');
+    AppStorage.setOrCreate<number>(LIST_SCROLL_COMMAND_REVISION_KEY,
+      (AppStorage.get<number>(LIST_SCROLL_COMMAND_REVISION_KEY) ?? 0) + 1);
+    // 设置页没有列表，重选只做「退回根层」。
+    if (this.activeRoute === GalleryRoute.Settings) {
+      this.routeResetVersion += 1;
+    }
+  }
+
   private setRootRoute(route: GalleryRoute): void {
     prepareSplitPaneRouteTransition();
     // 新页面从常驻位开始：底坞必须是可见的，各场景滚动帧里再按需上报收起。
@@ -606,8 +652,17 @@ struct Index {
       this.previousRoute = this.activeRoute;
     }
     this.activeRoute = route;
+    // F-193：查重弹窗只属于「下载页会话」。切到主页/设置/收藏再回来不该还挡着；
+    // 从查重点进详情、侧滑返回不算切路由，面板照常保留。
+    if (route !== GalleryRoute.Downloads) {
+      AppStorage.setOrCreate<boolean>(DEDUPE_PANEL_VISIBLE_KEY, false);
+      AppStorage.setOrCreate<string>(DEDUPE_GROUPS_GIDS_KEY, '');
+    }
     rememberContinuationRoute(route.toString());
     this.routeResetVersion++;
+    // 设置页里改过底栏项目后，切回任何页面都要让底坞按最新顺序重绘。
+    bumpDockRevision();
+    this.dockEntryKeys = dockItemKeys();
     // 通知列表场景清掉详情/阅读器/弹层等临时层，否则切回来仍停在上一本的详情。
     const resetRevision = AppStorage.get<number>(ROUTE_RESET_REVISION_KEY) ?? 0;
     AppStorage.setOrCreate<number>(ROUTE_RESET_REVISION_KEY, resetRevision + 1);
@@ -718,6 +773,7 @@ struct Index {
         Row() {
           FloatingDock({
             activeRoute: this.activeRoute,
+            entryKeys: this.dockEntryKeys,
             moreExpanded: this.dockMoreVisible,
             onMoreRequest: () => {
               this.dockMoreVisible = !this.dockMoreVisible;
@@ -729,8 +785,7 @@ struct Index {
               this.selectRoute(route);
             },
             onReselect: () => {
-              // 点当前 tab：只让当前场景回到根部，其他路由的缓存现场不动。
-              this.routeResetVersion += 1;
+              this.reselectCurrentRoute();
             }
           })
         }
@@ -758,6 +813,10 @@ struct Index {
             onSelect: (route: GalleryRoute) => {
               this.dockMoreVisible = false;
               this.selectRoute(route);
+            },
+            onReselect: () => {
+              this.dockMoreVisible = false;
+              this.reselectCurrentRoute();
             }
           })
         }
@@ -991,7 +1050,9 @@ struct Index {
       SettingsScene({
         resetVersion: this.routeResetVersion,
         onMenu: () => { this.openDrawer(); },
-        onSignedIn: () => { this.handleSignedIn(); }
+        onSignedIn: () => { this.handleSignedIn(); },
+        // F-150g：设置页触发下载页长任务（重新匹配）时切回下载场景。
+        onNavigateToDownloads: () => { this.selectRoute(GalleryRoute.Downloads); }
       })
         .transition(this.routeTransition())
     }

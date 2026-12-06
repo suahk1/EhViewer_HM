@@ -145,6 +145,9 @@ export function defaultSettingEntries(): SettingEntry[] {
     { key: 'ultra_dark_lightness', value: '50%' },
     { key: 'download_location', value: 'App files' },
     { key: 'download_public_root_path', value: '' },
+    // 公共下载目录默认写 .nomedia，避免图册被系统媒体库扫进相册。
+    // 安卓版一直是这样做的，鸿蒙媒体库同样跳过含该标记的目录。
+    { key: 'hide_download_from_gallery', value: 'On' },
     { key: 'download_thread', value: '5' },
     { key: 'download_sort_mode', value: 'Default' },
     // H@H 单节点实测 12s 超时，预载 5 张会抢占带宽拖慢当前页

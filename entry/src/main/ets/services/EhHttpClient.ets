@@ -1,4 +1,5 @@
 import { http } from '@kit.NetworkKit';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 import { FormField, buildFormBody } from './FormBody';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import {
@@ -13,6 +14,7 @@ import {
   TopListDetail
 } from '../model/GalleryModels';
 import { ehCookieStore } from './EhCookieStore';
+import { isSameOriginOrUpgrade, resolveRedirectUrl } from './RemoteStorageSupport';
 import { galleryStatusStore } from './GalleryStatusStore';
 import { EhUrl, FavListUrlBuilder, ListMode, ListUrlBuilder } from './EhUrl';
 import { GalleryDetailParseResult, parseGalleryDetail } from './GalleryDetailParser';
@@ -32,6 +34,7 @@ import {
 import { ehSpiderInfoStore } from './EhSpiderInfoStore';
 import { appSettingsStore } from './AppSettingsStore';
 import { parseErrorBodyStore } from './ParseErrorBodyStore';
+import { banSecondsFromBody, downloadPacingGuard } from './DownloadPacingGuard';
 import {
   acquireEhRequestAdmission,
   applyEhNetworkOptions,
@@ -39,6 +42,10 @@ import {
   EhRequestAdmission,
   EhRequestPlan,
   ensureEhHostRules,
+  escalateToDomainFronting,
+  noteEhTransportResult,
+  scheduleDohHostRefresh,
+  isDomainFrontingActive,
   isEhRouteReachableStatus,
   recordEhRequestOutcome,
   releaseEhRequestAdmission
@@ -101,6 +108,10 @@ const TEXT_CONNECT_TIMEOUT_MS: number = 15000;
 // 评论这类 POST 请求必超时。放宽到 30s，靠上层 deadline 兜底。
 const TEXT_READ_TIMEOUT_MS: number = 30000;
 const TEXT_DEADLINE_TIMEOUT_MS: number = 26000;
+// F-231：网络诊断专用短超时。诊断只回答「这个站通不通」，不需要等正文；
+// 用默认的 15s 连接 + 30s 读 + 3 次重试，一个死站点就能把整页诊断拖到 50s 以上。
+const DIAGNOSTIC_CONNECT_TIMEOUT_MS: number = 6000;
+const DIAGNOSTIC_READ_TIMEOUT_MS: number = 10000;
 const IMAGE_SEARCH_TIMEOUT_MS: number = 100000;
 const API_TIMEOUT_MS: number = 10000;
 const TEXT_RETRY_DELAYS_MS: number[] = [250, 750];
@@ -571,13 +582,20 @@ export class EhHttpClient {
       { label: 'E', url: EhUrl.HOST_E, referer: EhUrl.HOST_E },
       { label: 'EX', url: EhUrl.HOST_EX, referer: EhUrl.HOST_EX },
       { label: 'Forums', url: EhUrl.FORUM_ORIGIN + '/', referer: EhUrl.FORUM_ORIGIN + '/' },
-      { label: 'Repo', url: 'https://repo.e-hentai.org/', referer: EhUrl.HOST_E + '/' }
+      { label: 'Repo', url: 'https://repo.e-hentai.org/', referer: EhUrl.HOST_E + '/' },
+      // 图片搜索的两个依赖域：上传服务器（DNS 常被污染）与图床（封面下载）。
+      // 以前诊断不覆盖它们，用户遇到搜索封面/相似搜索失败时无从判断是哪个环节断了。
+      // 直接测图片搜索的真实端点：根路径会是 301 循环，看不出端点是否可用。
+      { label: 'upld', url: 'https://upld.e-hentai.org/upld/image_lookup.php', referer: EhUrl.HOST_E + '/' },
+      { label: 'ehgt', url: 'https://ehgt.org/', referer: EhUrl.HOST_E + '/' }
     ];
-    const results: NetworkDiagnosticResult[] = [];
+    // F-231：四路并行。原来串行执行，Repo 走投毒解析时单站就吃掉 50s
+    // （真机A 51754ms / 测试机 50728ms，两台一致），整页诊断 53s 没有任何反馈。
+    const tasks: Promise<NetworkDiagnosticResult>[] = [];
     for (let i = 0; i < targets.length; i++) {
-      results.push(await this.runNetworkDiagnosticTarget(targets[i]));
+      tasks.push(this.runNetworkDiagnosticTarget(targets[i]));
     }
-    return results;
+    return await Promise.all(tasks);
   }
 
   private async runNetworkDiagnosticTarget(target: NetworkDiagnosticTarget): Promise<NetworkDiagnosticResult> {
@@ -588,7 +606,10 @@ export class EhHttpClient {
       const probe = createEhRequestPlan(target.url);
       appLog.info(undefined, 'DiagPlan', target.label + ' -> ' + probe.url + ' fronted=' + probe.fronted +
         ' host=' + probe.host);
-      const response = await this.getText(target.url, target.referer, 0);
+      // F-231：诊断只判断「通不通」，不需要等正文也不该重试三次。
+      // 默认 3 次重试 × 30s 读超时会把一个死站点放大成 90s。
+      const response = await this.getText(target.url, target.referer, 0,
+        { connectTimeoutMs: DIAGNOSTIC_CONNECT_TIMEOUT_MS, readTimeoutMs: DIAGNOSTIC_READ_TIMEOUT_MS, attempts: 1 });
       const elapsedMs = Date.now() - startedAt;
       const ok = response.statusCode >= 200 && response.statusCode < 400;
       return {
@@ -809,8 +830,14 @@ export class EhHttpClient {
         'Parsed ' + parsed.galleries.length.toString() + ' galleries';
       this.saveParseErrorBodyIfNeeded('gallery_list', url, response.statusCode, parsed.warning, parsed.galleries.length === 0,
         response.body);
+      // F-229：合法的「空结果」不能当失败。表站收藏为空、搜索无命中时返回的是
+      // 200 + 正常页面 + "No hits found"，原来这里一律 ok=false，界面就弹
+      // 「加载失败」，还把另一站（里站 0 字节）的错误文案盖上来，看起来像网络故障。
+      // 实测：收藏页 E 站 200/10904 bytes/No hits found → 报「body 0 bytes」。
+      const emptyButValid = parsed.galleries.length === 0 &&
+        isExpectedEmptyResultWarning(parsed.warning);
       return {
-        ok: parsed.galleries.length > 0,
+        ok: parsed.galleries.length > 0 || emptyButValid,
         url: url,
         statusCode: response.statusCode,
         message: parseMessage,
@@ -833,6 +860,14 @@ export class EhHttpClient {
         resultCount: '',
         galleries: []
       };
+    }
+  }
+
+  // F-178：单页响应里出现封禁页时立刻让下载器暂停到解封，避免整条队列被烧空。
+  private noteRateBanIfNeeded(body: string): void {
+    const seconds: number = banSecondsFromBody(body);
+    if (seconds >= 0) {
+      downloadPacingGuard.noteBan(seconds);
     }
   }
 
@@ -1225,7 +1260,10 @@ export class EhHttpClient {
   async skipHathAndReloadPage(pageUrl: string, skipHathKey: string, site: GallerySite = GallerySite.E,
     referer: string = EhUrl.getReferer(site)): Promise<GalleryPageLoadResult> {
     if (skipHathKey.length === 0) {
-      return this.loadGalleryPage(pageUrl, site, referer);
+      // 页面没给 skip key 时，用 nl=on 强制「不使用 H@H」——E 站会返回 ehgt.org 直链
+      // （443 端口）。实测 H@H 节点普遍跑在高位端口（20001/30005/55555），
+      // 这些端口在当前网络下大面积超时，而 ehgt 的 443 是通的。
+      return this.loadGalleryPageHtml(appendQueryParam(pageUrl, 'nl', 'on'), site, referer);
     }
     return this.loadGalleryPageHtml(appendQueryParam(pageUrl, 'nl', skipHathKey), site, referer);
   }
@@ -1314,6 +1352,7 @@ export class EhHttpClient {
       }
 
       const parsed: GalleryPageApiParseResult = parseGalleryPageApi(response.body, pageUrl, showKey);
+      this.noteRateBanIfNeeded(response.body);
       this.saveParseErrorBodyIfNeeded('gallery_page_api', pageUrl, response.statusCode, parsed.warning, parsed.page === null,
         response.body);
       return {
@@ -1352,6 +1391,7 @@ export class EhHttpClient {
       }
 
       const parsed: GalleryPageParseResult = parseGalleryPage(response.body, pageUrl);
+      this.noteRateBanIfNeeded(response.body);
       this.saveParseErrorBodyIfNeeded('gallery_page_html', pageUrl, response.statusCode, parsed.warning, parsed.page === null,
         response.body);
       return {
@@ -1418,6 +1458,11 @@ export class EhHttpClient {
       const referer = EhUrl.getReferer(site);
       let response = await this.postMultipart(url, multipart.body, multipart.contentType, referer, EhUrl.getOrigin(site),
         IMAGE_SEARCH_TIMEOUT_MS);
+      appLog.info(undefined, 'ImgSearch', 'POST done status=' + response.statusCode.toString() +
+        ' loc=' + (response.headers !== undefined ?
+          responseHeaderValue(response.headers, 'location') : '-') +
+        ' bodyLen=' + response.body.length.toString() +
+        ' bodyHead=' + response.body.substring(0, 200).replace(/\s+/g, ' '));
       const redirectUrl = imageSearchRedirectUrl(response, url);
       if (redirectUrl.length > 0) {
         response = await this.getText(redirectUrl, referer, 0, {
@@ -1429,6 +1474,8 @@ export class EhHttpClient {
         return emptyGalleryListResult(url, httpStatusMessage(response.statusCode, response.body), response.statusCode);
       }
       const parsed: GalleryListParseResult = parseGalleryList(response.body);
+      appLog.info(undefined, 'ImgSearch', 'parsed galleries=' + parsed.galleries.length.toString() +
+        ' warning=' + parsed.warning);
       galleryStatusStore.syncCloudFavorites(parsed.galleries);
       await this.fillGalleryListByApi(parsed.galleries, url, site);
       this.saveParseErrorBodyIfNeeded('image_search', redirectUrl.length > 0 ? redirectUrl : url, response.statusCode,
@@ -1446,7 +1493,7 @@ export class EhHttpClient {
         galleries: parsed.galleries
       };
     } catch (error) {
-      return emptyGalleryListResult(url, networkErrorMessage(error));
+      return emptyGalleryListResult(url, imageSearchErrorMessage(url, networkErrorMessage(error)));
     }
   }
 
@@ -1682,7 +1729,9 @@ export class EhHttpClient {
         header: header,
         extraData: body,
         expectDataType: http.HttpDataType.STRING,
-        connectTimeout: frontingTimeout(plan, timeoutMs, url + '|multipart-connect', 350),
+        // F-163：连接超时拆分——连接阶段 20 秒必须给出结果（原 100s 硬等让用户
+        // 对着转圈等到怀疑人生），读取阶段保留完整 timeoutMs（上传大图确实要久）。
+        connectTimeout: frontingTimeout(plan, Math.min(timeoutMs, 20000), url + '|multipart-connect', 350),
         readTimeout: frontingTimeout(plan, timeoutMs, url + '|multipart-read', 1200),
         maxRedirects: 0
       };
@@ -1776,9 +1825,29 @@ async function requestTextWithRetry(requester: () => Promise<EhHttpResponse>, ma
         await sleepRetry(attempt);
         continue;
       }
+      // F-180：线路真实可用性投票（VPN 线路失败会临时降级到 IP+前置）。
+      noteEhTransportResult(true);
       return response;
     } catch (error) {
       lastError = networkErrorMessage(error);
+      // F-163（用户定稿）：TLS/连接类失败说明直连线路被当前网络环境拒绝
+      // （VPN 挂着时 hosts 强制直连的 IP 握手失败是典型场景）——自动升级到
+      // 域名前置并让下一次重试按前置发出。escalate 幂等：已激活返回 false。
+      // 纯 timeout 不升级（可能是网慢，线路本身没坏）。
+      const transportFailed = lastError.toLowerCase().indexOf('tls') >= 0 ||
+        lastError.toLowerCase().indexOf('ssl') >= 0 ||
+        lastError.toLowerCase().indexOf('connection failed') >= 0 ||
+        lastError.toLowerCase().indexOf('reset') >= 0 ||
+        lastError.toLowerCase().indexOf('refused') >= 0 ||
+        lastError.toLowerCase().indexOf('unreachable') >= 0;
+      if (attempt + 1 < maxAttempts && !isDomainFrontingActive() && transportFailed) {
+        escalateToDomainFronting();
+      }
+      // F-179：线路失败同时重新拉一次 DoH IP（内置表可能已过期），下一次重试即用新 IP。
+      if (transportFailed) {
+        noteEhTransportResult(false);
+        scheduleDohHostRefresh(true);
+      }
       if (attempt + 1 >= maxAttempts || !isTransientError(lastError)) {
         throw new Error(lastError);
       }
@@ -1830,11 +1899,52 @@ function yieldToEventLoop(): Promise<void> {
   });
 }
 
+// 请求携带 Cookie，自动跟随重定向会把登录态带到 Location 指向的任意主机。
+// 统一关闭自动跳转，只手工跟随同源（或 http→https 升级）跳转，GET 才跟，
+// 其他方法遇到 3xx 原样返回交给调用方。
+const MAX_SAME_ORIGIN_REDIRECTS: number = 3;
+
 async function requestToCompletion(request: http.HttpRequest, url: string,
   options: http.HttpRequestOptions): Promise<http.HttpResponse> {
+  options.maxRedirects = 0;
+  let currentUrl = url;
   try {
-    return await request.request(url, options);
+    for (let hop = 0; hop <= MAX_SAME_ORIGIN_REDIRECTS; hop++) {
+      const response = await request.request(currentUrl, options);
+      const statusCode = Number(response.responseCode);
+      if (statusCode !== 301 && statusCode !== 302 && statusCode !== 303 && statusCode !== 307 &&
+        statusCode !== 308) {
+        return response;
+      }
+      // 301/302/303：浏览器语义是改用 GET 访问新地址，这里照做（图片搜索 POST 后
+      // 上传服务器常回 302 跳到结果页）。307/308 要求保持方法与正文，超出本函数能力，
+      // 原样返回交给调用方。
+      if (options.method !== undefined && options.method !== http.RequestMethod.GET) {
+        if (statusCode === 307 || statusCode === 308) {
+          return response;
+        }
+        options.method = http.RequestMethod.GET;
+        options.extraData = undefined;
+      }
+      const location = responseHeaderValue(response.header as Record<string, Object>, 'location');
+      const nextUrl = resolveRedirectUrl(currentUrl, location);
+      if (nextUrl.length === 0 || nextUrl === currentUrl) {
+        return response;
+      }
+      if (!isSameOriginOrUpgrade(currentUrl, nextUrl)) {
+        hilog.warn(0x0000, 'EhViewer', 'redirect blocked %{public}s -> %{public}s', currentUrl, nextUrl);
+        throw new Error('Redirect to another server was blocked');
+      }
+      currentUrl = nextUrl;
+    }
+    throw new Error('Too many redirects');
   } catch (error) {
+    if (error instanceof Error && error.message === 'Redirect to another server was blocked') {
+      throw error;
+    }
+    if (error instanceof Error && error.message === 'Too many redirects') {
+      throw error;
+    }
     throw new Error(networkErrorMessage(error));
   }
 }
@@ -2108,6 +2218,19 @@ function frontingTimeout(plan: EhRequestPlan, baseTimeoutMs: number, seed: strin
   return baseTimeoutMs + ((hash >>> 0) % (maxJitterMs + 1));
 }
 
+// 图片搜索的上传服务器是独立域名（upld.*），国内网络下该域名常被 DNS 污染到
+// 不相关 IP，表现就是一分钟超时。把这种情况说清楚，别让用户以为是功能坏了。
+function imageSearchErrorMessage(url: string, fallback: string): string {
+  if (url.indexOf('upld.') < 0) {
+    return fallback;
+  }
+  const lower = fallback.toLowerCase();
+  if (lower.indexOf('timeout') >= 0 || lower.indexOf('timed out') >= 0 || lower.indexOf('network') >= 0) {
+    return 'upload server unreachable (the upld hostname is likely DNS-poisoned on this network; try a proxy)';
+  }
+  return fallback;
+}
+
 function emptyGalleryListResult(url: string, message: string, statusCode: number = 0): GalleryListLoadResult {
   return {
     ok: false,
@@ -2130,7 +2253,8 @@ function buildImageSearchMultipartBody(imagePath: string, useSimilarityScan: boo
   const chunks: ArrayBuffer[] = [];
   chunks.push(stringToUtf8Buffer('--' + boundary + '\r\n'));
   chunks.push(stringToUtf8Buffer('Content-Disposition: form-data; name="sfile"; filename="' + fileName +
-    '"; size="40"\r\n'));
+    '"\r\n'));
+  // 回到 0.1.1 之前的历史值。服务端按文件内容判断，不依赖这里的 MIME。
   chunks.push(stringToUtf8Buffer('Content-Type: file\r\n\r\n'));
   chunks.push(fileData);
   chunks.push(stringToUtf8Buffer('\r\n'));
@@ -2218,7 +2342,10 @@ function concatBuffers(chunks: ArrayBuffer[]): ArrayBuffer {
 function imageFileName(path: string): string {
   const index = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
   const name = index >= 0 ? path.substring(index + 1) : path;
-  return name.indexOf('.') > 0 ? name : name + '.jpg';
+  const dot = name.lastIndexOf('.');
+  const base = dot > 0 ? name.substring(0, dot) : name;
+  // 上传给图片搜索的图统一是 JPEG，文件名也统一成 .jpg，避免服务端按扩展名拒绝。
+  return (base.length > 0 ? base : 'image') + '.jpg';
 }
 
 function imageSearchRedirectUrl(response: EhHttpResponse, baseUrl: string): string {

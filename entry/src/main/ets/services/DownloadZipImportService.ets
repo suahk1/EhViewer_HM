@@ -1,16 +1,16 @@
 import { common } from '@kit.AbilityKit';
 import { zlib } from '@kit.BasicServicesKit';
-import { fileIo as fs } from '@kit.CoreFileKit';
+import { fileIo as fs, storageStatistics } from '@kit.CoreFileKit';
 import { GalleryInfo, GallerySite } from '../model/GalleryModels';
 import { ehDownloadFileStore, RestoredDownloadGallery } from './EhDownloadFileStore';
-import { DownloadInfo, DownloadState, ehDownloadStore } from './EhDownloadStore';
+import { DownloadState, ehDownloadStore } from './EhDownloadStore';
 import { ehHistoryStore } from './EhHistoryStore';
 import { ehCookieStore } from './EhCookieStore';
 import { EhHttpClient, GalleryListLoadResult } from './EhHttpClient';
 import { ListUrlBuilder } from './EhUrl';
 import { rebuildRestoredDownloadMetadata } from './DownloadMetadataRestore';
+import { zipHasUnsafeEntry } from './ZipEntrySafety';
 import { gallerySiteCandidates } from './EhUrl';
-import { ensureLocalThumbnail, flushScanLog, logScan } from './LocalFolderImportService';
 import { appKeepAlive } from './AppKeepAlive';
 import {
   directoryModifiedTimeMs,
@@ -24,25 +24,26 @@ const ZIP_EXTENSION: string = '.zip';
 const MAX_METADATA_SEARCH_DEPTH: number = 5;
 const MAX_ZIP_UNCOMPRESSED_BYTES: number = 16 * 1024 * 1024 * 1024;
 
+// 最近一次 ZIP 导入因空间不足放弃时的缺口字节数（需要 - 可用）；成功路径重置为 0。
+// 不放进返回值：函数返回类型是 RestoredDownloadGallery[]，ArkTS 严格类型不允许塞别的对象。
+let lastZipImportShortageBytes: number = 0;
+// 最近一次导入是否因压缩包含越界路径被拒绝。
+let zipImportUnsafe: boolean = false;
+
+export function lastZipImportShortage(): number {
+  return lastZipImportShortageBytes;
+}
+
+export function lastZipImportUnsafe(): boolean {
+  return zipImportUnsafe;
+}
+
 export interface DownloadZipImportResult {
   found: number;
   processed: number;
   skipped: number;
   processedPaths: string[];
   importedGalleries: RestoredDownloadGallery[];
-}
-
-export interface DownloadRestoreResult {
-  restored: number;
-  added: number;
-  updated: number;
-  skipped: number;
-  migrated: number;
-  localOnly: number;
-  totalBytes: number;
-  metadataRebuilt: number;
-  metadataFetched: number;
-  archives: DownloadZipImportResult;
 }
 
 export async function importPublicDownloadArchives(context: common.UIAbilityContext, site: GallerySite,
@@ -75,16 +76,17 @@ export async function importPublicDownloadArchives(context: common.UIAbilityCont
   return result;
 }
 
-export async function importDownloadedArchiveAndRegister(context: common.UIAbilityContext, zipPath: string,
-  site: GallerySite, gallery: GalleryInfo): Promise<number> {
-  const result = await importPublicDownloadArchives(context, site, [zipPath], gallery);
-  if (result.importedGalleries.length <= 0) {
+// 解包结果的统一入库：补元数据 → 写记录/状态/进度/目录 → 落盘。
+// 原来这段逻辑在已删除的扫描登记循环里，ZIP 入口与单包导入共用。
+async function registerImportedGalleries(context: common.UIAbilityContext,
+  galleries: RestoredDownloadGallery[], site: GallerySite): Promise<number> {
+  if (galleries.length <= 0) {
     return 0;
   }
-  await rebuildRestoredDownloadMetadata(context, result.importedGalleries, site);
+  await rebuildRestoredDownloadMetadata(context, galleries, site);
   let restored = 0;
-  for (let i = 0; i < result.importedGalleries.length; i++) {
-    const imported = result.importedGalleries[i];
+  for (let i = 0; i < galleries.length; i++) {
+    const imported = galleries[i];
     const item = ehDownloadStore.addGallery(imported.gallery, '', directoryModifiedTimeMs(imported.directory));
     if (item === null) {
       continue;
@@ -101,95 +103,49 @@ export async function importDownloadedArchiveAndRegister(context: common.UIAbili
   return restored;
 }
 
-export async function restoreDownloadedItemsAndArchives(context: common.UIAbilityContext, site: GallerySite,
-  scanPublicArchives: boolean): Promise<DownloadRestoreResult> {
-  // 扫描成百上千个目录同样可能跑很久，挂长时任务保证切后台不被冻结。
+export async function importDownloadedArchiveAndRegister(context: common.UIAbilityContext, zipPath: string,
+  site: GallerySite, gallery: GalleryInfo): Promise<number> {
+  const result = await importPublicDownloadArchives(context, site, [zipPath], gallery);
+  return await registerImportedGalleries(context, result.importedGalleries, site);
+}
+
+// 手动指定文件夹：扫该文件夹顶层的 *.zip（不递归），解包后入库。
+// F-134 起这是 ZIP 导入唯一入口（原「默认扫下载根上一级」的路径已删——
+// 用户要求点进去必须显式选文件夹，不做任何无确认的自动扫描）。
+export async function importZipArchivesFromFolder(context: common.UIAbilityContext, site: GallerySite,
+  folderPath: string): Promise<DownloadZipImportResult> {
+  const paths = listZipFilesInFolder(folderPath);
+  if (paths.length <= 0) {
+    return emptyZipImportResult();
+  }
   await appKeepAlive.acquire(context);
   try {
-    return await restoreDownloadedItemsAndArchivesInner(context, site, scanPublicArchives);
+    const result = await importPublicDownloadArchives(context, site, paths);
+    await registerImportedGalleries(context, result.importedGalleries, site);
+    return result;
   } finally {
     await appKeepAlive.release();
   }
 }
 
-async function restoreDownloadedItemsAndArchivesInner(context: common.UIAbilityContext, site: GallerySite,
-  scanPublicArchives: boolean): Promise<DownloadRestoreResult> {
-  await ehDownloadStore.load(context);
-  const archives: DownloadZipImportResult = scanPublicArchives ?
-    await importPublicDownloadArchives(context, site) : emptyZipImportResult();
-  const restored = await ehDownloadFileStore.restoreDownloadedGalleries(context);
-  // 这里是纯登记：磁盘上有、记录里没有的图册补进列表。
-  // 已有记录一律不动 —— 不重建队列、不重算状态、不改进度、不刷新元数据、不联网。
-  let added = 0;
-  let skipped = 0;
-  let migrated = 0;
-  let localOnly = 0;
-  let totalBytes = 0;
-  for (let i = 0; i < restored.length; i++) {
-    const source = restored[i];
-    logScan('scan dir=' + pathBaseName(source.directory) + ' images=' + source.finished.toString() +
-      ' total=' + source.total.toString() + ' gid=' + source.gallery.gid.toString() +
-      ' token=' + (source.gallery.token.length > 0 ? 'yes' : 'no'));
-    const existing = source.gallery.gid > 0 ? findDownloadItem(source.gallery.gid) : null;
-    if (existing !== null) {
-      logScan('  -> skip (record exists gid=' + source.gallery.gid.toString() + ')');
-      // 记录已在，只修正指向已失效目录的路径，其余字段一律不动。
-      if (!pathExists(existing.archiveUri)) {
-        ehDownloadStore.setStorage(existing.gid, source.directory, source.fileSize);
-      }
-      skipped++;
-      continue;
-    }
-    if (source.gallery.token.length > 0) {
-      const item = ehDownloadStore.addGallery(source.gallery, '', directoryModifiedTimeMs(source.directory));
-      if (item === null) {
-        continue;
-      }
-      const total = Math.max(source.total, source.finished);
-      ehDownloadStore.setState(item.gid, total > 0 && source.finished >= total ?
-        DownloadState.Finish : DownloadState.None);
-      ehDownloadStore.setProgress(item.gid, source.finished, total,
-        source.finished * DOWNLOAD_PAGE_PROGRESS_SCALE);
-      ehDownloadStore.setStorage(item.gid, source.directory, source.fileSize);
-      totalBytes += source.fileSize;
-      if (source.migrated === true) {
-        migrated++;
-      }
-      added++;
-      continue;
-    }
-    // 没有元数据、也匹配不到服务器：登记为本地图档，用目录名和本地缩略图显示。
-    const title = source.gallery.title.length > 0 ? source.gallery.title : pathBaseName(source.directory);
-    if (ehDownloadStore.hasLocalGalleryTitle(title)) {
-      logScan('  -> skip (same title already registered)');
-      skipped++;
-      continue;
-    }
-    const thumb = ensureLocalThumbnail(context, source.directory, title);
-    const localItem = ehDownloadStore.addLocalGallery(title, source.directory, thumb, source.finished,
-      source.fileSize, directoryModifiedTimeMs(source.directory));
-    if (localItem === null) {
-      continue;
-    }
-    totalBytes += source.fileSize;
-    localOnly++;
-    added++;
+function listZipFilesInFolder(folderPath: string): string[] {
+  if (folderPath.length === 0) {
+    return [];
   }
-  await ehDownloadStore.save(context);
-  flushScanLog(context, 'restore scan: dirs=' + restored.length.toString() + ' added=' + added.toString() +
-    ' skipped=' + skipped.toString() + ' localOnly=' + localOnly.toString());
-  return {
-    restored: restored.length,
-    added: added,
-    updated: 0,
-    skipped: skipped,
-    migrated: migrated,
-    localOnly: localOnly,
-    totalBytes: totalBytes,
-    metadataRebuilt: 0,
-    metadataFetched: 0,
-    archives: archives
-  };
+  try {
+    const names = fs.listFileSync(folderPath);
+    const paths: string[] = [];
+    for (let i = 0; i < names.length; i++) {
+      const path = folderPath + '/' + names[i];
+      if (names[i].toLowerCase().endsWith(ZIP_EXTENSION) && !isDirectory(path)) {
+        paths.push(path);
+      }
+    }
+    paths.sort();
+    return paths;
+  } catch (error) {
+    return [];
+  }
 }
 
 function emptyZipImportResult(): DownloadZipImportResult {
@@ -202,27 +158,6 @@ function emptyZipImportResult(): DownloadZipImportResult {
   };
 }
 
-function findDownloadItem(gid: number): DownloadInfo | null {
-  const items = ehDownloadStore.getItems();
-  for (let i = 0; i < items.length; i++) {
-    if (items[i].gid === gid) {
-      return items[i];
-    }
-  }
-  return null;
-}
-
-function pathExists(path: string): boolean {
-  if (path.length === 0) {
-    return false;
-  }
-  try {
-    fs.accessSync(path);
-    return true;
-  } catch (_error) {
-    return false;
-  }
-}
 
 function listPublicZipFiles(context: common.UIAbilityContext): string[] {
   try {
@@ -259,7 +194,20 @@ async function importOneArchive(context: common.UIAbilityContext, zipPath: strin
   const sandboxZip = workRoot + '/archive.zip';
   const extractedRoot = workRoot + '/extracted';
   removeDirectoryTree(workRoot);
-  ensureDirectory(extractedRoot);
+  // 不走 ensureDirectory（其 accessSync/mkdirSync 组合在部分路径上抛
+  // 「No such file or directory」导致 ZIP 导入静默跳过）——直接用与
+  // SettingsScene rawzip 通道同款的 mkdirSync(recursive) 两连击。
+  try {
+    fs.mkdirSync(workRoot, true);
+  } catch (_error) {
+    console.info('[ZipImport] mkdir workRoot failed: ' + String(_error));
+  }
+  try {
+    fs.mkdirSync(extractedRoot, true);
+  } catch (_error) {
+    console.info('[ZipImport] mkdir extractedRoot failed: ' + String(_error));
+  }
+  console.info('[ZipImport] dirs ready workRootExists=' + fs.accessSync(workRoot).toString());
   try {
     // 先量体积再决定是否复制：旧顺序是先把整个 ZIP 拷进缓存再判断大小，
     // 几百 MB 的包在主线程同步复制就是几秒白卡（B-01 的 ZIP 分支）。
@@ -267,42 +215,82 @@ async function importOneArchive(context: common.UIAbilityContext, zipPath: strin
     try {
       compressedSize = fs.statSync(zipPath).size;
     } catch (error) {
+      console.info('[ZipImport] skip: stat failed path=' + zipPath);
       return [];
     }
     if (compressedSize <= 0) {
+      console.info('[ZipImport] skip: empty zip size=' + compressedSize.toString());
       return [];
     }
+    console.info('[ZipImport] step1 stat ok size=' + compressedSize.toString());
     const originalSize = await zlib.getOriginalSize(zipPath);
+    console.info('[ZipImport] step2 originalSize=' + originalSize.toString());
     if (originalSize <= 0 || originalSize > MAX_ZIP_UNCOMPRESSED_BYTES) {
+      console.info('[ZipImport] skip: originalSize out of range');
       return [];
     }
+    // 空间预检：解压期间原包 + ZIP 副本 + 解压内容三份同时占盘，爆盘会留下
+    // 无法恢复的半包并拖垮整台设备。zlib.decompressFile 没有进度回调，
+    // 没法逐段中止，所以预检缓冲放宽到解压总量的 20%。
+    const requiredBytes = Math.floor((originalSize + compressedSize) * 1.2) + 64 * 1024 * 1024;
+    let freeBytes = -1;
+    try {
+      freeBytes = await storageStatistics.getFreeSize();
+    } catch (error) {
+      // 查不到剩余空间时不拦截（保持旧行为），只记录，让导入继续。
+      console.info('[ZipImport] free size query failed: ' + String(error));
+    }
+    if (freeBytes >= 0 && freeBytes < requiredBytes) {
+      console.info('[ZipImport] skip: not enough free space free=' + freeBytes.toString() +
+        ' required=' + requiredBytes.toString());
+      lastZipImportShortageBytes = requiredBytes - freeBytes;
+      return [];
+    }
+    if (zipHasUnsafeEntry(zipPath)) {
+      console.info('[ZipImport] skip: unsafe entry in zip');
+      zipImportUnsafe = true;
+      return [];
+    }
+    console.info('[ZipImport] step3 pre-copy srcExists=' + fs.accessSync(zipPath).toString() +
+      ' workRootExists=' + fs.accessSync(workRoot).toString());
     fs.copyFileSync(zipPath, sandboxZip);
     const options: zlib.Options = {
       pathSeparatorStrategy: zlib.PathSeparatorStrategy.PATH_SEPARATOR_STRATEGY_REPLACE_BACKSLASH
     };
     await zlib.decompressFile(sandboxZip, extractedRoot, options);
+    lastZipImportShortageBytes = 0;
+    zipImportUnsafe = false;
+    console.info('[ZipImport] step4 decompress ok');
     const metadataRoots: string[] = [];
     findMetadataRoots(extractedRoot, 0, metadataRoots);
     if (metadataRoots.length > 0) {
+      console.info('[ZipImport] metadata roots=' + metadataRoots.length.toString());
       return importMetadataRoots(context, metadataRoots);
     }
 
     const gid = galleryIdFromArchiveName(pathBaseName(zipPath));
     if (gid <= 0) {
+      console.info('[ZipImport] skip: no gid in name=' + pathBaseName(zipPath));
       return [];
     }
     const imageRoot = findSingleImageRoot(extractedRoot);
     if (imageRoot.length === 0) {
+      console.info('[ZipImport] skip: no single image root gid=' + gid.toString());
       return [];
     }
     const gallery = await resolveArchiveGallery(client, site, gid, pathBaseName(zipPath), seedGallery);
     if (gallery === null || gallery.token.length === 0) {
+      console.info('[ZipImport] skip: resolve failed gid=' + gid.toString() +
+        ' local=' + (findLocalGallery(gid) !== null ? 'yes' : 'no'));
       return [];
     }
     const target = ehDownloadFileStore.importGalleryDirectory(context, imageRoot, gallery);
     const restored = ehDownloadFileStore.inspectRestoredGalleryDirectory(target);
+    console.info('[ZipImport] import done gid=' + gid.toString() + ' restored=' + (restored !== null ? 'yes' : 'null'));
     return restored === null ? [] : [restored];
   } catch (error) {
+    const err = error as Error;
+    console.info('[ZipImport] skip: exception msg=' + err.message + ' stack=' + (err.stack ?? 'none'));
     return [];
   } finally {
     removeDirectoryTree(workRoot);
@@ -313,11 +301,45 @@ function importMetadataRoots(context: common.UIAbilityContext, roots: string[]):
   const imported: RestoredDownloadGallery[] = [];
   for (let i = 0; i < roots.length; i++) {
     const source = ehDownloadFileStore.inspectRestoredGalleryDirectory(roots[i]);
-    if (source === null || source.gallery.gid <= 0 || source.gallery.token.length === 0) {
+    if (source === null) {
+      console.info('[ZipImport] meta root[' + i.toString() + '] inspect=null dir=' + roots[i]);
       continue;
+    }
+    if (source.gallery.gid <= 0) {
+      console.info('[ZipImport] meta root[' + i.toString() + '] gid=0 dir=' + roots[i]);
+      continue;
+    }
+    // F-160（用户定稿方案 A）：目录名 fallback 只有 gid 没有 token——原过滤在
+    // 「按 gid 从本地记录补全」之前就把 token 空的丢了，导致无元数据的图片包
+    // 全部被误跳过。token 空时按 gid 从本地已导入记录/历史补全（先导入备份
+    // 再导入 ZIP 的换机流程必然命中）；本地也没有才跳过。
+    if (source.gallery.token.length === 0) {
+      const local = findLocalGallery(source.gallery.gid);
+      if (local === null || local.token.length === 0) {
+        console.info('[ZipImport] meta root[' + i.toString() + '] gid=' + source.gallery.gid.toString() +
+          ' no local token, skip');
+        continue;
+      }
+      source.gallery.token = local.token;
+      if (local.title.length > 0) {
+        source.gallery.title = local.title;
+      }
+      if (local.uploader !== undefined && local.uploader.length > 0) {
+        source.gallery.uploader = local.uploader;
+      }
+      if (local.category !== undefined && local.category > 0) {
+        source.gallery.category = local.category;
+      }
+      if (local.posted !== undefined && local.posted.length > 0) {
+        source.gallery.posted = local.posted;
+      }
+      console.info('[ZipImport] meta root[' + i.toString() + '] token filled from local gid=' +
+        source.gallery.gid.toString());
     }
     const target = ehDownloadFileStore.importGalleryDirectory(context, roots[i], source.gallery);
     const restored = ehDownloadFileStore.inspectRestoredGalleryDirectory(target);
+    console.info('[ZipImport] meta root[' + i.toString() + '] imported target=' + target +
+      ' restored=' + (restored !== null ? 'yes' : 'null'));
     if (restored !== null) {
       appendUniqueRestored(imported, [restored]);
     }

@@ -400,3 +400,16 @@ export function gallerySiteCandidates(selectedSite: GallerySite): GallerySite[] 
   }
   return [selectedSite];
 }
+
+// F-229：收藏页专用候选。已登录但 cookie 里没有 igneous 时，Ex 恒定返回
+// 200 + 0 字节（实测两台设备一致），而表站同 cookie 是 200 + 完整页面。
+// 主站选 Ex 时若只发 Ex 一条请求，收藏页必然「加载失败：No gallery rows parsed」。
+// 因此登录态下收藏双站并行：有 igneous 时 Ex 先成功（主站优先），
+// 没有 igneous 时由表站接住。顺序即优先级，race 取第一个成功者。
+export function favoriteSiteCandidates(selectedSite: GallerySite): GallerySite[] {
+  if (!ehCookieStore.hasCookies()) {
+    return [selectedSite];
+  }
+  return selectedSite === GallerySite.Ex ?
+    [GallerySite.Ex, GallerySite.E] : [GallerySite.E, GallerySite.Ex];
+}

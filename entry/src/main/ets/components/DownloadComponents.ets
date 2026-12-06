@@ -116,12 +116,8 @@ export struct DownloadStatusFilterOverlay {
   @State popupWidth: number = 0;
   @State popupHeight: number = 0;
   @Link selectedStatuses: string[];
-  @Prop hasFailed: boolean = false;
   onCancel: () => void = () => {};
   onApply: () => void = () => {};
-  onClearFailed: () => void = () => {};
-  onRetryFailed: () => void = () => {};
-  onRematchCloud: () => void = () => {};
 
   build() {
     Stack({ alignContent: Alignment.Center }) {
@@ -169,22 +165,9 @@ export struct DownloadStatusFilterOverlay {
         .layoutWeight(1)
         .scrollBar(BarState.Auto)
 
-        Row({ space: 10 }) {
-          Button(uiText('Cancel'))
-            .height(40)
-            .layoutWeight(1)
-            .fontSize(14)
-            .fontColor(uiMaterialForegroundColor(themePrimaryText()))
-            .backgroundColor(uiMaterialBackground(themeFieldBackground()))
-            .borderRadius(uiRadius(8))
-            .backgroundEffect(uiTransparentButtonBackgroundEffect())
-            .systemMaterial(uiButtonMaterial())
-            .onClick(() => {
-              this.onCancel();
-            })
-
-          if (this.hasFailed) {
-            Button(uiText('Retry failed'))
+        Column({ space: 10 }) {
+          Row({ space: 10 }) {
+            Button(uiText('Cancel'))
               .height(40)
               .layoutWeight(1)
               .fontSize(14)
@@ -194,48 +177,23 @@ export struct DownloadStatusFilterOverlay {
               .backgroundEffect(uiTransparentButtonBackgroundEffect())
               .systemMaterial(uiButtonMaterial())
               .onClick(() => {
-                this.onRetryFailed();
+                this.onCancel();
               })
 
-            Button(uiText('Rematch cloud'))
+            Button(uiText('OK'))
               .height(40)
               .layoutWeight(1)
               .fontSize(14)
-              .fontColor(uiMaterialForegroundColor(themePrimaryText()))
-              .backgroundColor(uiMaterialBackground(themeFieldBackground()))
+              .fontColor(uiMaterialForegroundColor(themeOnPrimaryText()))
+              .backgroundColor(uiMaterialBackground(themePrimaryColor()))
               .borderRadius(uiRadius(8))
               .backgroundEffect(uiTransparentButtonBackgroundEffect())
               .systemMaterial(uiButtonMaterial())
               .onClick(() => {
-                this.onRematchCloud();
-              })
-
-            Button(uiText('Clear failed'))
-              .height(40)
-              .layoutWeight(1)
-              .fontSize(14)
-              .fontColor(uiMaterialForegroundColor(themeDangerText()))
-              .backgroundColor(uiMaterialBackground(themeFieldBackground()))
-              .borderRadius(uiRadius(8))
-              .backgroundEffect(uiTransparentButtonBackgroundEffect())
-              .systemMaterial(uiButtonMaterial())
-              .onClick(() => {
-                this.onClearFailed();
+                this.onApply();
               })
           }
-
-          Button(uiText('OK'))
-            .height(40)
-            .layoutWeight(1)
-            .fontSize(14)
-            .fontColor(uiMaterialForegroundColor(themeOnPrimaryText()))
-            .backgroundColor(uiMaterialBackground(themePrimaryColor()))
-            .borderRadius(uiRadius(8))
-            .backgroundEffect(uiTransparentButtonBackgroundEffect())
-            .systemMaterial(uiButtonMaterial())
-            .onClick(() => {
-              this.onApply();
-            })
+          .width('100%')
         }
         .width('100%')
       }
@@ -262,9 +220,13 @@ export struct DownloadStatusFilterOverlay {
 export struct DownloadToolColumn {
   @Prop expanded: boolean = false;
   @Prop hasSelection: boolean = false;
+  // F-142：选中数角标（主钮右上角常驻）。
+  @Prop selectionCount: number = 0;
   @Prop canOperate: boolean = false;
   @Prop canJump: boolean = false;
   @Prop canRandom: boolean = false;
+  // F-232：有「已完成但缺页」或失败的记录时，才显示批量补下入口。
+  @Prop canRetry: boolean = false;
   @Prop maxExpandedHeight: number = 360;
   @Prop showTranslationButton: boolean = true;
   @Prop translationEnabled: boolean = false;
@@ -280,6 +242,7 @@ export struct DownloadToolColumn {
   onRematch: () => void = () => {};
   onDedupe: () => void = () => {};
   onRandom: () => void = () => {};
+  onRetry: () => void = () => {};
   onTranslate: () => void = () => {};
   onSelectAll: () => void = () => {};
   onLabel: () => void = () => {};
@@ -307,7 +270,7 @@ export struct DownloadToolColumn {
     if (this.hasSelection) {
       return this.showTranslationButton ? 9 : 8;
     }
-    return this.showTranslationButton ? 11 : 10;
+    return this.showTranslationButton ? 12 : 11;
   }
 
   private primaryIndex(): number {
@@ -357,7 +320,8 @@ export struct DownloadToolColumn {
     if (index === 7) return 'dedupe';
     if (index === 8 && this.showTranslationButton) return 'translate';
     if (index === (this.showTranslationButton ? 9 : 8)) return 'random';
-    if (index === (this.showTranslationButton ? 10 : 9)) return 'sort';
+    if (index === (this.showTranslationButton ? 10 : 9)) return 'retry';
+    if (index === (this.showTranslationButton ? 11 : 10)) return 'sort';
     return '';
   }
 
@@ -379,6 +343,7 @@ export struct DownloadToolColumn {
       return this.translationEnabled ? uiText('Show original titles') : uiText('Translate titles');
     }
     if (kind === 'random') return uiText('Random');
+    if (kind === 'retry') return uiText('Redownload missing');
     return '';
   }
 
@@ -398,6 +363,7 @@ export struct DownloadToolColumn {
     if (kind === 'dedupe') return $r('sys.symbol.arrow_up_circle');
     if (kind === 'translate') return $r('sys.symbol.translate');
     if (kind === 'random') return $r('sys.symbol.shuffle');
+    if (kind === 'retry') return $r('sys.symbol.arrow_down_circle');
     return $r('sys.symbol.more');
   }
 
@@ -411,6 +377,9 @@ export struct DownloadToolColumn {
     }
     if (kind === 'random') {
       return this.canRandom;
+    }
+    if (kind === 'retry') {
+      return this.canRetry;
     }
     return kind.length > 0;
   }
@@ -485,6 +454,8 @@ export struct DownloadToolColumn {
       this.onTranslate();
     } else if (kind === 'random' && this.canRandom) {
       this.onRandom();
+    } else if (kind === 'retry' && this.canRetry) {
+      this.onRetry();
     }
   }
 
@@ -573,6 +544,7 @@ export struct DownloadToolColumn {
         isEnabled: true,
         primary: true,
         active: this.activeActionIndex === this.primaryIndex(),
+        badgeText: this.selectionCount > 0 ? this.selectionCount.toString() : '',
         side: this.side,
         directTap: false
       })
@@ -624,6 +596,16 @@ export struct DownloadCardStatus {
     return this.cardState.displayState === DownloadDisplayState.Active;
   }
 
+  // 速度是关键数据，不能因为值为 0 就消失：
+  // 下载中、排队中（含缺页退避重试）都占速度位，值为 0 写「0 B/s」。
+  // 之前排队行只在 missingPages>0 时显示，别的排队任务整段空白，看着像没在跑也没在等。
+  private showsSpeed(): boolean {
+    if (this.cardState.displayState === DownloadDisplayState.Active) {
+      return true;
+    }
+    return this.cardState.displayState === DownloadDisplayState.Queued;
+  }
+
   build() {
     Column() {
       Row() {
@@ -642,23 +624,30 @@ export struct DownloadCardStatus {
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .margin({ left: 6 })
           .layoutWeight(1)
-        if (this.isDownloading() && this.cardState.speedText.length > 0) {
-          Text(this.cardState.speedText)
+        // 下载中恒占速度位：速度为 0（页面全在重试、一个字节都没进来）时原来整段隐藏，
+        // 界面只剩「下载中 136/139」，看着就像速度显示被删了。0 也要写出来——
+        // 「0 B/s」是「在跑但没数据」，空白是「没这个功能」。
+        if (this.showsSpeed()) {
+          Text(this.cardState.speedText.length > 0 ? this.cardState.speedText : '0 B/s')
             .fontSize(11)
             .fontColor(themeTertiaryText())
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .id('download-speed-' + this.item.gid.toString())
         }
       }
       .width('100%')
 
       Row() {
-        Progress({ value: this.cardState.progressValue, total: 100, type: ProgressType.Linear })
-          .value(this.cardState.progressValue)
-          .width('100%')
-          .height(4)
-          .color(downloadDisplayColor(this.cardState.displayState))
-          .backgroundColor(themeDividerColor())
+        // 完成态不画进度条（满格无信息量），但页数行保留（F-136）。
+        if (this.cardState.displayState !== DownloadDisplayState.Done) {
+          Progress({ value: this.cardState.progressValue, total: 100, type: ProgressType.Linear })
+            .value(this.cardState.progressValue)
+            .width('100%')
+            .height(4)
+            .color(downloadDisplayColor(this.cardState.displayState))
+            .backgroundColor(themeDividerColor())
+        }
       }
         .width('100%')
         .height(4)

@@ -19,7 +19,6 @@ export struct DetailComments {
   @Prop translateComments: boolean = false;
   onRetrySection: () => void = () => {};
   onComments: () => void = () => {};
-  onWriteComment: () => void = () => {};
   onVoteComment: (comment: GalleryComment, vote: number) => void = (_comment: GalleryComment, _vote: number) => {};
   onOpenGalleryLink: (url: string) => void = (_url: string) => {};
   @State visibleCommentItems: GalleryComment[] = [];
@@ -45,35 +44,31 @@ export struct DetailComments {
             .fontSize(13)
             .fontColor(themeSecondaryText())
         } else if (this.visibleCommentItems.length > 0) {
-          Text(uiText('See all') + ' (' + this.visibleCommentItems.length.toString() + ')')
+          // F-154 合并（用户定稿）：写评论只走「全部评论」整页入口（页内输入框），
+          // 详情页不再放独立的「写评论」按钮（原浮层整套已删）。
+          // 用户补充：入口必须是胶囊按钮样式，让人一眼看出可点（视觉=按钮、
+          // 实现仍是 Text——Button 的 onClick 在此场景不触发，F-154 已实证）。
+          Text(uiText('All comments') + ' (' + this.visibleCommentItems.length.toString() + ')')
+            .fontSize(13)
+            .fontColor(themeAccentTextColor())
+            .backgroundColor(uiCapsuleButtonBackground())
+            .borderRadius(uiRadius(17))
+            .padding({ left: 12, right: 12, top: 7, bottom: 7 })
+            .onClick(() => {
+              this.onComments();
+            })
+        } else {
+          // 0 条评论也要有写入口：进评论页直接写（此前 0 条时无任何入口）。
+          Text(uiText('Write comment'))
             .fontSize(13)
             .fontColor(themeAccentTextColor())
             .onClick(() => {
               this.onComments();
             })
-        } else {
-          Text('0 ' + uiText('comments'))
-            .fontSize(13)
-            .fontColor(themeSecondaryText())
-        }
-        if (this.isDetailLoaded) {
-          Button(uiText('Write comment'), { type: ButtonType.Capsule, stateEffect: true })
-            .height(34)
-            .fontSize(13)
-            .fontColor(themeAccentTextColor())
-            .backgroundColor(uiCapsuleButtonBackground())
-            .borderRadius(uiRadius(17))
-            .margin({ left: 10 })
-            .onClick(() => this.onWriteComment())
         }
       }
       .width('100%')
       .margin({ bottom: 10 })
-      .onClick(() => {
-        if (this.isDetailLoaded) {
-          this.onComments();
-        }
-      })
 
       if (this.sectionFailed) {
         DetailSectionRetry({

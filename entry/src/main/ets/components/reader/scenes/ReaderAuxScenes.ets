@@ -241,6 +241,14 @@ export struct CommentsScene {
       .width('100%')
       .layoutWeight(1)
       .clip(true)
+      // F-157：点评论列表/页面空白处收起键盘（清焦点）。此前键盘弹出后
+      // 点外面不收，只能按返回或继续输入。
+      .onClick(() => {
+        try {
+          this.getUIContext().getFocusController().clearFocus();
+        } catch (_error) {
+        }
+      })
       Column() {
         CommentComposer({
           draft: this.commentDraft,

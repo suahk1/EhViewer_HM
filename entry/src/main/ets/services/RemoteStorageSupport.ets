@@ -30,10 +30,9 @@ export function normalizeRemoteStorageUrl(value: string): string {
   if (trimmed.length === 0) {
     return '';
   }
+  // 不再自动补 http://：无协议的地址会连带把 Basic 认证送进明文通道，
+  // 保存时要求用户显式写出 https:// 或 http://，由校验直接拒绝缺协议的输入。
   let url = trimmed;
-  if (!URL_SCHEME_PATTERN.test(url)) {
-    url = 'http://' + url;
-  }
   while (url.endsWith('/')) {
     url = url.substring(0, url.length - 1);
   }
@@ -353,6 +352,35 @@ export function keywordTombstoneKey(keyword: string): string {
 export function isRedirectStatus(statusCode: number): boolean {
   return statusCode === 301 || statusCode === 302 || statusCode === 303 || statusCode === 307 ||
     statusCode === 308;
+}
+
+// Redirect credential guard: the WebDAV client reuses one request options object that carries
+// the Basic Authorization header, so a malicious or compromised server could otherwise bounce
+// those credentials to any host by answering with a Location header. Rules:
+//   same origin                      -> follow
+//   http -> https, same host[:port]  -> follow (upgrade to encryption on the same server)
+//   https -> http                    -> refuse (downgrade would leak the credentials in clear text)
+//   different host or port           -> refuse (credentials must never leave the configured server)
+export function isSameOriginOrUpgrade(currentUrl: string, nextUrl: string): boolean {
+  const current = URL_AUTHORITY_PATTERN.exec(currentUrl.trim());
+  const next = URL_AUTHORITY_PATTERN.exec(nextUrl.trim());
+  if (current === null || next === null) {
+    return false;
+  }
+  const currentScheme = current[1].toLowerCase();
+  const nextScheme = next[1].toLowerCase();
+  if (nextScheme !== 'https://' && nextScheme !== 'http://') {
+    return false;
+  }
+  const sameAuthority = current[2].toLowerCase() === next[2].toLowerCase() &&
+    (current[3] ?? '') === (next[3] ?? '');
+  if (!sameAuthority) {
+    return false;
+  }
+  if (currentScheme === 'http://' && nextScheme === 'https://') {
+    return true;
+  }
+  return currentScheme === nextScheme;
 }
 
 // Resolves a Location header against the request URL so redirected WebDAV requests can be

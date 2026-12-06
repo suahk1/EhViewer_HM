@@ -17,7 +17,7 @@ import {
   ReaderSessionPageState,
   READER_SESSION_REVISION_KEY
 } from '../services/ReaderSessionStore';
-import { readerComicTranslationService } from '../services/ReaderComicTranslationService';
+import { CHINESE_PAGE_SKIP_MESSAGE, readerComicTranslationService } from '../services/ReaderComicTranslationService';
 import { readerOcrDebugLog } from '../services/ReaderOcrDebugLog';
 import { cancelQueuedReaderImageRequests, IMAGE_DOWNLOAD_PRIORITY_READER, readerImageCache } from '../services/ReaderImageCache';
 import {
@@ -60,6 +60,8 @@ export struct ReaderSessionScene {
   @State comicTranslationActive: boolean = false;
   @State comicTranslationNotice: string = '';
   @State comicTranslationNoticeRevision: number = 0;
+  // 中文页提示每个阅读会话只弹一次：中文漫画翻页时每页都提示就是噪音。
+  private chinesePageNoticeShown: boolean = false;
   @StorageProp(READER_SESSION_REVISION_KEY) @Watch('onSessionRevisionChange') sessionRevision: number = 0;
   private loadedSessionRevision: number = -1;
   private readerPreviewMap: Map<number, GalleryPreview> = new Map();
@@ -374,11 +376,18 @@ export struct ReaderSessionScene {
       }
 
       const skipKey = current.skipHathKey;
-      if (skipKey.length === 0 || usedSkipKeys.indexOf(skipKey) >= 0 ||
-        attempt >= READER_IMAGE_SERVER_ATTEMPT_LIMIT - 1) {
+      if (attempt >= READER_IMAGE_SERVER_ATTEMPT_LIMIT - 1) {
         break;
       }
-      usedSkipKeys.push(skipKey);
+      if (skipKey.length > 0) {
+        if (usedSkipKeys.indexOf(skipKey) >= 0) {
+          break;
+        }
+        usedSkipKeys.push(skipKey);
+      }
+      // skipKey 为空也继续换：由 skipHathAndReloadPage 用 nl=on 强制走 ehgt 直链。
+      // 之前这里直接 break，导致「页面没给 skip key」时一次失败就彻底放弃，
+      // 而失败原因往往是 H@H 高位端口不通，换到 ehgt 本可以出图。
       const reloadUrl = current.pageUrl.length > 0 ? current.pageUrl : previewPageUrl;
       if (reloadUrl.length === 0) {
         break;
@@ -388,6 +397,12 @@ export struct ReaderSessionScene {
         if (!result.ok && result.message.length > 0) {
           lastError = result.message;
         }
+        break;
+      }
+      if (skipKey.length === 0 && this.isSameHathImageServer(current.imageUrl, result.page.imageUrl)) {
+        // The report's own device log showed that nl=on can return the same
+        // H@H endpoint. Stop instead of retrying the identical high-port node.
+        lastError = 'The image server did not change after nl=on';
         break;
       }
       current = cloneGalleryPage(result.page);
@@ -408,6 +423,20 @@ export struct ReaderSessionScene {
       this.renderVersion++;
       this.persistSession();
     }
+  }
+
+  private isSameHathImageServer(previousUrl: string, nextUrl: string): boolean {
+    const previous = /^https?:\/\/([^\/?#]+)/i.exec(previousUrl);
+    const next = /^https?:\/\/([^\/?#]+)/i.exec(nextUrl);
+    if (previous === null || next === null) {
+      return false;
+    }
+    const previousAuthority = previous[1].toLowerCase();
+    const nextAuthority = next[1].toLowerCase();
+    const previousHost = previousAuthority.replace(/:\d+$/, '');
+    const nextHost = nextAuthority.replace(/:\d+$/, '');
+    return previousAuthority === nextAuthority && previousHost.endsWith('.hath.network') &&
+      nextHost.endsWith('.hath.network');
   }
 
   private applyCachedReaderPage(index: number, cachedPage: GalleryPage, fallbackPageUrl: string): void {
@@ -1046,6 +1075,18 @@ export struct ReaderSessionScene {
       }
       if (index === this.pageIndex) {
         const detail = _error instanceof Error ? _error.message : String(_error);
+        if (detail === CHINESE_PAGE_SKIP_MESSAGE) {
+          // 中文页不是失败，只在本次阅读会话首次遇到时提示一次。
+          // 延迟 1.8 秒：开启翻译时「已开始漫画翻译」的 toast 会先弹出来，
+          // 中文提示紧跟着弹会被它覆盖，用户就看不到这条。
+          if (!this.chinesePageNoticeShown) {
+            this.chinesePageNoticeShown = true;
+            setTimeout(() => {
+              this.setComicTranslationNotice('Detected Chinese page, translation skipped');
+            }, 1800);
+          }
+          return;
+        }
         const suffix = detail.length > 120 ? detail.slice(0, 120) + '…' : detail;
         this.setComicTranslationNotice(
           suffix.length > 0 && suffix !== 'Comic translation failed' ?

@@ -12,7 +12,7 @@ import {
   downloadSizeText,
   galleryDisplayTitle,
   getAbilityContext,
-  uiText, padTwo} from '../shared/AppRuntime';
+  uiText, padTwo, detailPreviewColumnSetting } from '../shared/AppRuntime';
 import {
   themeDividerColor,
   themeFieldBackground,
@@ -185,6 +185,27 @@ export struct LocalGalleryDetailScene {
         }
       }
     }
+  }
+
+  // 网格页码必须用「文件里的页号」，不能用「第几个文件」。
+  // 目录缺页时（实测 gid 4023670 缺 81 号）按位置编号会让 81 之后整体前移一格：
+  // 第 81 格显示的是第 82 页的图，点进去阅读器却按页号取第 81 页 —— 用户看到的就是
+  // 「点倒数第四张，出来倒数第六张」。阅读器和下载器都按页号取文件，这里对齐它们。
+  private previewPageNumber(index: number): number {
+    const path = index < this.previewPaths.length ? this.previewPaths[index] : '';
+    if (path.length > 0) {
+      const slash = path.lastIndexOf('/');
+      const base = slash >= 0 ? path.substring(slash + 1) : path;
+      const dot = base.lastIndexOf('.');
+      const stem = dot >= 0 ? base.substring(0, dot) : base;
+      if (/^\d+$/.test(stem)) {
+        const value = Number.parseInt(stem, 10);
+        if (Number.isFinite(value) && value > 0) {
+          return value;
+        }
+      }
+    }
+    return index + 1;
   }
 
   private coverUrl(): string {
@@ -415,6 +436,11 @@ export struct LocalGalleryDetailScene {
   @State previewContentWidth: number = 0;
 
   private previewColumns(): number {
+    // F-150b：设置里固定列数（2/3/4）优先；Auto 走自适应。
+    const fixed = detailPreviewColumnSetting();
+    if (fixed >= 2) {
+      return fixed;
+    }
     const available = Math.max(0, this.previewContentWidth);
     if (available <= 0 || Number.isNaN(available)) {
       return 3;
@@ -429,7 +455,10 @@ export struct LocalGalleryDetailScene {
     if (available <= 0 || columns <= 0 || Number.isNaN(available)) {
       return 132;
     }
-    return Math.max(112, Math.floor((available - gap * (columns - 1)) / columns));
+    // F-150b：固定列数下按真实可用宽度均分；F-150i 修复：下限 72 在 6 列时仍会
+    // 撑出屏幕（72×6>屏宽），与云端 DetailPreviews 统一降到 40。
+    const computed = Math.floor((available - gap * (columns - 1)) / columns);
+    return Math.max(40, Math.min(computed, Math.floor(available / columns)));
   }
 
   private previewTileHeight(): number {
@@ -482,13 +511,13 @@ export struct LocalGalleryDetailScene {
                 heightValue: this.previewTileHeight(),
                 radiusValue: uiRadius(6)
               })
-              Text((index + 1).toString())
+              Text(this.previewPageNumber(index).toString())
                 .fontSize(11)
                 .fontColor(themeTertiaryText())
             }
             .margin({ right: 8, bottom: 8 })
             .onClick(() => {
-              this.onRead(index);
+              this.onRead(this.previewPageNumber(index) - 1);
             })
           }, (path: string) => path)
         }

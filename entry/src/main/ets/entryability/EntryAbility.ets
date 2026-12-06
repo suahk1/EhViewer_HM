@@ -22,7 +22,7 @@ import {
   ehCommentBlacklistStore
 } from '../services/EhCommentBlacklistStore';
 import { appLog } from '../services/AppLogService';
-import { DEBUG_SETTINGS_PANEL_KEY, runActiveBackHandler } from '../shared/AppRuntime';
+import { DEBUG_SETTINGS_PANEL_KEY, pendingDebugAction, runActiveBackHandler } from '../shared/AppRuntime';
 import { DOWNLOAD_NOTIFICATION_OPEN_DIRECTORY_KEY } from '../services/DownloadNotificationSupport';
 import {
   pauseBackgroundImageRequests,
@@ -30,7 +30,12 @@ import {
   resumeBackgroundImageRequests
 } from '../services/ReaderImageCache';
 import { ehDownloadManager } from '../services/EhDownloadManager';
+import { ehDownloadStore } from '../services/EhDownloadStore';
+import { repairLocalGalleryCovers } from '../services/LocalFolderImportService';
+import { healLocalDirectoryBindings } from '../services/LocalBindingHealService';
+import { galleryListSnapshotStore } from '../services/GalleryListSnapshotStore';
 import { remoteStorageSyncService } from '../services/RemoteStorageSyncService';
+import { appKeepAlive } from '../services/AppKeepAlive';
 import { DAILY_CHECK_IN_FOREGROUND_REVISION_KEY } from '../services/EhDailyCheckInService';
 import {
   buildReaderContinuationSnapshot,
@@ -70,6 +75,7 @@ import {
   normalizeIdentityAuthenticationOption,
   STATUS_BAR_HEIGHT_KEY,
   TOP_AVOID_HEIGHT_KEY,
+  prewarmLocalPresence,
   uiText
 } from '../shared/AppRuntime';
 import { LANGUAGE_REVISION_KEY } from '../shared/AppStrings';
@@ -106,6 +112,24 @@ export default class EntryAbility extends UIAbility {
     this.captureDownloadDirectory(want);
     this.captureContinuation(want);
     this.captureDebugPanel(want);
+    // F-184：启动即把「有目录的图册封面」换成沙箱内首图，不等用户点进详情。
+    // F-206：必须先补「记录 → 本地目录」绑定。换机/导出备份后 archiveUri 全空，
+    // 直接跑封面修复会 candidates=0（实测 424 条一条都没命中），
+    // 结果已下载图册的封面全部退回 ehgt.org 网络图，DNS 污染下就是长期转圈。
+    ehDownloadStore.ensureLoaded(this.context).then(async () => {
+      try {
+        await healLocalDirectoryBindings(this.context);
+      } catch (_healError) {
+      }
+      // F-264：绑定补完再预热存在性缓存。挂在这里而不是页面里，是因为
+      // NavigationComponents 的 load().then 在真机上并不可靠（实测预热从未执行），
+      // 结果每次进下载页都是 393 条全 miss、同步 stat 300ms。
+      prewarmLocalPresence();
+      repairLocalGalleryCovers(this.context);
+    }).catch(() => {
+    });
+    galleryListSnapshotStore.ensureLoaded(this.context).catch(() => {
+    });
   }
 
   private registerCrashObserver(): void {
@@ -302,12 +326,22 @@ export default class EntryAbility extends UIAbility {
   }
 
   private captureDebugPanel(want: Want): void {
+    console.info('[ExtractDebug] capture called, params=' + JSON.stringify(want.parameters || {}));
     if (want.parameters === undefined) {
       return;
     }
     const value = want.parameters['debug_panel'];
     if (typeof value === 'string' && value.length > 0) {
       AppStorage.setOrCreate(DEBUG_SETTINGS_PANEL_KEY, value);
+    }
+    const action = want.parameters['debug_action'];
+    if (typeof action === 'string' && action.length > 0) {
+      console.info('[ExtractDebug] capture sets pendingDebugAction=' + action);
+      pendingDebugAction.value = action;
+    }
+    const target = want.parameters['debug_target'];
+    if (typeof target === 'string' && target.length > 0) {
+      pendingDebugAction.target = target;
     }
   }
 
@@ -464,6 +498,9 @@ export default class EntryAbility extends UIAbility {
   }
 
   onForeground(): void {
+    // F-164：回前台释放浏览态保活（切后台时申请的那份）。
+    // 引用计数兜底：下载/导入正在跑时 holders>0 不会真正停止。
+    appKeepAlive.release();
     this.notifyDailyCheckInForeground();
     remoteStorageSyncService.initialize(this.context);
     if (this.appWasBackground) {
@@ -536,6 +573,9 @@ export default class EntryAbility extends UIAbility {
   }
 
   onBackground(): void {
+    // F-164（用户拍板必须做）：切后台立即申请长时任务，防止系统省电冻结杀进程。
+    // 浏览态没有批任务持有保活，打字几分钟回来就被杀——这里补上浏览态覆盖。
+    appKeepAlive.acquire(this.context);
     this.appWasBackground = true;
     remoteStorageSyncService.pause();
     pauseBackgroundImageRequests();

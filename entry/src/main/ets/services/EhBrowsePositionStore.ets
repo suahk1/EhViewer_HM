@@ -13,6 +13,8 @@ export interface BrowsePosition {
 export interface BrowsePositionsBackupInfo {
   bookmarkDrawer?: BrowsePosition;
   downloads?: BrowsePosition;
+  // 通用列表（主页/收藏等）按场景 key 持久化（F-135）。
+  routes?: Record<string, BrowsePosition>;
 }
 
 function emptyBrowsePosition(): BrowsePosition {
@@ -37,6 +39,7 @@ function cloneBrowsePosition(value: BrowsePosition): BrowsePosition {
 export class EhBrowsePositionStore {
   private bookmarkDrawer: BrowsePosition = emptyBrowsePosition();
   private downloads: BrowsePosition = emptyBrowsePosition();
+  private routes: Record<string, BrowsePosition> = {};
   private context?: common.UIAbilityContext;
   private loaded: boolean = false;
   private loadPromise: Promise<void> | null = null;
@@ -64,10 +67,33 @@ export class EhBrowsePositionStore {
     return cloneBrowsePosition(this.downloads);
   }
 
+  getRoutePosition(key: string): BrowsePosition {
+    const value = this.routes[key];
+    return cloneBrowsePosition(value === undefined ? emptyBrowsePosition() : value);
+  }
+
+  updateRoutePosition(key: string, anchorId: string, anchorIndex: number, offset: number): void {
+    if (key.length === 0) {
+      return;
+    }
+    this.routes[key] = normalizeBrowsePosition({
+      anchorId: anchorId,
+      anchorIndex: anchorIndex,
+      offset: offset
+    });
+    this.scheduleSave();
+  }
+
   getBackupInfo(): BrowsePositionsBackupInfo {
+    const routes: Record<string, BrowsePosition> = {};
+    const keys = Object.keys(this.routes);
+    for (let i = 0; i < keys.length; i++) {
+      routes[keys[i]] = cloneBrowsePosition(this.routes[keys[i]]);
+    }
     return {
       bookmarkDrawer: cloneBrowsePosition(this.bookmarkDrawer),
-      downloads: cloneBrowsePosition(this.downloads)
+      downloads: cloneBrowsePosition(this.downloads),
+      routes: routes
     };
   }
 
@@ -77,6 +103,12 @@ export class EhBrowsePositionStore {
     }
     if (value.downloads !== undefined) {
       this.downloads = normalizeBrowsePosition(value.downloads);
+    }
+    if (value.routes !== undefined) {
+      const keys = Object.keys(value.routes);
+      for (let i = 0; i < keys.length; i++) {
+        this.routes[keys[i]] = normalizeBrowsePosition(value.routes[keys[i]]);
+      }
     }
     this.scheduleSave();
   }
@@ -125,10 +157,17 @@ export class EhBrowsePositionStore {
         const parsed = JSON.parse(raw) as BrowsePositionsBackupInfo;
         this.bookmarkDrawer = normalizeBrowsePosition(parsed.bookmarkDrawer);
         this.downloads = normalizeBrowsePosition(parsed.downloads);
+        if (parsed.routes !== undefined) {
+          const keys = Object.keys(parsed.routes);
+          for (let i = 0; i < keys.length; i++) {
+            this.routes[keys[i]] = normalizeBrowsePosition(parsed.routes[keys[i]]);
+          }
+        }
       }
     } catch (error) {
       this.bookmarkDrawer = emptyBrowsePosition();
       this.downloads = emptyBrowsePosition();
+      this.routes = {};
     } finally {
       this.loaded = true;
       this.loadPromise = null;

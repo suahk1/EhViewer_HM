@@ -196,7 +196,7 @@ interface GeminiModelListResponse {
 
 const MAX_CACHE_ENTRIES: number = 1200;
 const DEFAULT_MAX_ACTIVE_REQUESTS: number = 3;
-const MACHINE_BATCH_MAX_ACTIVE_REQUESTS: number = 1;
+const MACHINE_BATCH_MAX_ACTIVE_REQUESTS: number = 3;
 const MACHINE_BATCH_WINDOW_MS: number = 200;
 const MACHINE_BATCH_MAX_ITEMS: number = 20;
 const TRANSLATION_CHUNK_LENGTH: number = 2400;
@@ -1036,6 +1036,14 @@ async function requestText(url: string, method: http.RequestMethod, body: string
   if (translationRequest && !allowWhenDisabled && AppStorage.get<boolean>(TRANSLATION_ENABLED_KEY) !== true) {
     throw new Error(TRANSLATION_CANCELLED_MESSAGE);
   }
+  // 只接受 http(s) 地址：裸域名、ftp、file 之类不该进入网络请求。
+  if (!/^https?:[/][/]/i.test(url)) {
+    throw new Error('Translation endpoint must be a full http(s) URL');
+  }
+  // 带密钥的接口不允许明文 HTTP：Bearer token / API key 走明文等于直接公开。
+  if (/^http:[/][/]/i.test(url) && (bearerToken.length > 0 || googleApiKey.length > 0)) {
+    throw new Error('Custom translation endpoint must use https:// when an API key is set');
+  }
   const request = acquireHttpRequest();
   try {
     if (cancellationToken !== undefined && !cancellationToken.track(request)) {
@@ -1063,7 +1071,10 @@ async function requestText(url: string, method: http.RequestMethod, body: string
       expectDataType: http.HttpDataType.STRING,
       usingCache: false,
       connectTimeout: timeout,
-      readTimeout: timeout
+      readTimeout: timeout,
+      // 不跟随重定向：翻译接口没有合法跳转场景，跟随只会让 Authorization
+      // 与 x-goog-api-key 被 302 送到任意主机。
+      maxRedirects: 0
     };
     applyConfiguredProxyOptions(options);
     if (method === http.RequestMethod.POST) {

@@ -138,6 +138,10 @@ const FAVORITE_SLOT_PANEL_CHROME_HEIGHT: number = 112;
 // 但请求其实还在跑、成功后又会自己恢复——纯粹是误报。放到 30s，并对齐列表页的 25s 量级。
 const DETAIL_SECTION_TIMEOUT_MS: number = 30000;
 
+// E-Hentai 预览每页 20 格；断网/详情拿不到时的本地兜底沿用同一口径，
+// 这样翻页手感与在线一致，也不会一次挂满上百个缩略图。
+const LOCAL_PREVIEW_PAGE_SIZE: number = 20;
+
 @Component
 struct AddFavoriteDialog {
   @State popupWidth: number = 0;
@@ -365,17 +369,8 @@ export struct GalleryDetailHostScene {
   @State showInfo: boolean = false;
   @State showComments: boolean = false;
   @State commentDraft: string = '';
-  // 写评论改为底部浮层输入条：不再整页切到评论视图，输入时仍能看到详情内容。
-  @State commentBarVisible: boolean = false;
-  // 详情页根容器当前高度（vp）：键盘避让 resize 是否生效、生效多少都以它为准，
-  // 浮层位置自己算，不赌系统行为。
-  @State containerHeightVp: number = 0;
-  // 浮层打开时刻：点外部收起有 400ms 保护期，防止打开的那次点击穿透
-  private commentBarOpenedAtMs: number = 0;
-  // 评论区改为底部浮层后，详情页本身不会为键盘让位，这里自己记键盘高度做上推。
-  @State keyboardHeightVp: number = 0;
-  // 官方文档：translate 的 y 直接用 keyboardHeightChange 返回的 px 值，不做 vp 换算。
-  @State keyboardHeightPx: number = 0;
+  // F-154 后续合并（用户定稿）：写评论只保留「全部评论」整页入口（页内输入框），
+  // 详情页底部浮层输入条（commentBarVisible/键盘定位/防穿透整套）已删除。
   @State commentPosting: boolean = false;
   @State commentPostStatus: string = '';
   @State detail: GalleryDetail = createEmptyDetail();
@@ -410,7 +405,6 @@ export struct GalleryDetailHostScene {
   @State detailStartScrollOffset: number = 0;
 
   aboutToAppear(): void {
-    this.watchKeyboardHeight();
     this.detailStartScrollOffset = this.initialDetailScrollOffset;
     this.loadDetailFromLink();
     this.unregisterDetailBackHandler = pushDetailBackHandler(() => this.handleDetailSystemBack());
@@ -433,6 +427,9 @@ export struct GalleryDetailHostScene {
   // localPreviewPaths 供「云端预览图单张加载失败」时按页兜底；
   // 云端 previewSet 有效时列表照常显示云端预览，绝不覆盖。
   @State localPreviewPaths: string[] = [];
+  // F-268：当前预览是否由本地页顶替。只由 applyLocalPreviewFallback 置 true、
+  // 详情成功（云端 previewSet 非空）时置 false，避免联网状态被误判成本地模式。
+  private previewLocalMode: boolean = false;
 
   private collectLocalPreviewPaths(): string[] {
     const context = getAbilityContext();
@@ -440,20 +437,48 @@ export struct GalleryDetailHostScene {
       return [];
     }
     const item = ehDownloadStore.getItemByGid(this.detail.gid);
-    if (item === undefined || item.archiveUri.length === 0) {
+    if (item === undefined) {
       return [];
     }
+    // F-265：archiveUri 为空是换机/迁移后的常态（导出时被剥掉），不能据此判定
+    // 「本地没有」。先按 gid/标题回下载根解析目录，再判页图。
     let directory = item.archiveUri;
+    if (directory.length === 0) {
+      directory = ehDownloadFileStore.downloadedGalleryDirectory(context, item);
+    }
+    if (directory.length === 0) {
+      return [];
+    }
     if (ehDownloadFileStore.listLocalPageImages(directory).length <= 0) {
       directory = ehDownloadFileStore.downloadedGalleryDirectory(context, item);
       if (directory.length === 0 || ehDownloadFileStore.listLocalPageImages(directory).length <= 0) {
         return [];
       }
     }
+    // 必须按「页号」对齐，不能直接返回文件列表：
+    // 目录缺页时（实测 4023670 缺 81 号）文件列表会整体前移，预览第 81 格显示的是第 82 页的图，
+    // 点进去阅读器按页号取第 81 页——用户看到的就是「点第 84 张出来第 82 张」。
+    const map = ehDownloadFileStore.buildPageImagePathMap(directory);
+    if (map.size > 0) {
+      let maxPage = 0;
+      map.forEach((_path: string, page: number) => {
+        if (page > maxPage) {
+          maxPage = page;
+        }
+      });
+      const aligned: string[] = [];
+      for (let page = 1; page <= maxPage; page++) {
+        aligned.push(map.get(page) ?? '');
+      }
+      return aligned;
+    }
+    // 非页码命名的本地图档（导入的散图）没法按页号对齐，退回位置序，至少顺序不乱。
     return ehDownloadFileStore.listLocalPageImages(directory);
   }
 
   // 云端预览确认拿不到（详情失败/超时/previewSet 空）时，本地页整区兜底。
+  // F-268：兜底必须分页且能被翻页。原来兜底把全部本地页塞一页、previewPages 仍是 0，
+  // 断网时预览区既没有可翻的页，又被 sectionFailed 的「Previews unavailable」条盖住。
   private applyLocalPreviewFallback(): void {
     const paths = this.collectLocalPreviewPaths();
     this.localPreviewPaths = paths;
@@ -463,8 +488,12 @@ export struct GalleryDetailHostScene {
     }
     const previews: GalleryPreview[] = [];
     for (let i = 0; i < paths.length; i++) {
+      if (paths[i].length === 0) {
+        // 页号空洞（本地缺这一页）：不塞空图，否则整段会多出一个空白格。
+        continue;
+      }
       previews.push({
-        index: i + 1,
+        index: i,  // F-140：统一 0-based（与云端 parsePreviewSet 一致），本地兜底不再错位
         pageUrl: '',
         imageUrl: paths[i],
         width: 0,
@@ -474,8 +503,18 @@ export struct GalleryDetailHostScene {
       });
     }
     this.detail.previewSet = previews;
-    this.visiblePreviews = cloneGalleryPreviews(previews);
-    this.previewPageSize = seedPreviewMap(this.previewMap, previews, this.previewPageSize);
+    // 分页口径与在线一致：20 格/页。否则一次挂几十上百格既卡又翻不了页。
+    this.previewPageSize = LOCAL_PREVIEW_PAGE_SIZE;
+    this.detail.previewPages = Math.max(1, Math.ceil(previews.length / LOCAL_PREVIEW_PAGE_SIZE));
+    if (this.detail.pages <= 0) {
+      this.detail.pages = paths.length;
+    }
+    // 这个标志只在这里置位：真正用本地页顶替了预览。详情成功时显式清零，
+    // 绝不再用「本地页号 >= 云端页号」之类的推导，上次正是那样把联网状态也判成本地模式。
+    this.previewLocalMode = true;
+    this.previewJumpLoading = false;
+    this.visiblePreviews = selectPreviewPage(previews, 0, LOCAL_PREVIEW_PAGE_SIZE);
+    this.previewPageSize = seedPreviewMap(this.previewMap, previews, LOCAL_PREVIEW_PAGE_SIZE);
     this.renderVersion++;
   }
 
@@ -516,6 +555,8 @@ export struct GalleryDetailHostScene {
     this.sectionsMessage = '';
     this.detailStatus = 'Retrying ' + section + '...';
     this.renderVersion++;
+    // F-268：本地页已经在顶替预览时，点「重试」先去联网要一次云端预览；
+    // 但断网下必然失败，失败后仍回到本地页，不能把能看的本地预览打成「不可用」。
     if (section === 'previews' && this.detailLoaded) {
       // 详情主体已经拿到，只是预览页没拉到：补拉下一页，不整页重刷。
       this.loadNextDetailPreviewPage().catch(() => {});
@@ -657,7 +698,15 @@ export struct GalleryDetailHostScene {
       if (!result.ok) {
         this.detailRequestUrl = result.url;
         this.detailStatus = result.statusText;
-        this.markSectionsFailed(result.statusText);
+        // F-257：云端详情拿不到（离线 / 表站连不上）时，本地已有的页必须照常显示。
+        // 原来这里无条件 markSectionsFailed，而 DetailPreviews 在 sectionFailed 时只画
+        // 「Previews unavailable」+ 重试按钮，本地图一格都出不来。
+        // 网络失败走的是 result.ok=false 这条分支，不会进下面的 catch，
+        // 所以 catch 里那句「本地页整区兜底」从来没有生效过。
+        this.applyLocalPreviewFallback();
+        if (this.detail.previewSet.length === 0) {
+          this.markSectionsFailed(result.statusText);
+        }
         this.renderVersion++;
         if (done !== undefined) {
           done();
@@ -678,6 +727,11 @@ export struct GalleryDetailHostScene {
       this.localPreviewPaths = this.collectLocalPreviewPaths();
       if (this.detail.previewSet.length === 0) {
         this.applyLocalPreviewFallback();
+      } else {
+        // F-268：云端预览有效就必须退出本地模式，否则翻页/加载更多会被本地分支拦死
+        // （上一版正是这样：联网后只能看第一页 20 张，后面一张都加载不出来）。
+        this.previewLocalMode = false;
+        this.previewJumpLoading = false;
       }
       this.optimisticFavorite = this.detail.isFavorited;
       this.syncLocalFavoriteState(true);
@@ -724,36 +778,6 @@ export struct GalleryDetailHostScene {
     return detail;
   }
 
-  private watchKeyboardHeight(): void {
-    try {
-      const context = this.getUIContext().getHostContext();
-      if (context === undefined) {
-        return;
-      }
-      window.getLastWindow(context).then((win: window.Window) => {
-        try {
-          win.on('keyboardHeightChange', (height: number) => {
-            const vp = this.getUIContext().px2vp(height);
-            appLog.info(undefined, 'KbHeight', 'raw=' + height.toString() + ' vp=' + vp.toString() +
-              ' viewport=' + this.viewportHeight.toString());
-            this.keyboardHeightPx = height;
-            this.keyboardHeightVp = vp;
-          });
-        } catch (_error) {
-        }
-      }).catch(() => {
-      });
-    } catch (_error) {
-    }
-  }
-
-  // 目前能确认可用的一版：position 直接取「视口 - 键盘 - 96」，
-  // 输入框可见可输入（实测落在屏幕 628px 处，位置偏高但没被遮挡）。
-  // 系数调节试过 1.85 会直接把输入框顶出可视区，不再盲试。
-  private keyboardTopVp(): number {
-    return Math.max(0, Math.round(this.viewportHeight - this.keyboardHeightVp - 96));
-  }
-
   private openComments(): void {
     if (!this.detailLoaded) {
       return;
@@ -761,19 +785,6 @@ export struct GalleryDetailHostScene {
     // 「查看全部评论」：整页评论场景（完整列表 + 内置输入框），F-105 问题4。
     this.showComments = true;
     this.saveNavigationState();
-    this.renderVersion++;
-  }
-
-  // 「写评论」：底部浮层输入条，输入时详情仍可见。
-  private openCommentComposer(): void {
-    if (!this.detailLoaded) {
-      return;
-    }
-    this.commentBarVisible = true;
-    this.commentBarOpenedAtMs = Date.now();
-    // 记录打开时刻：遮罩要在 400ms 后才开始响应点击，避免「点写评论」这一次点击
-    // 在抬起阶段落到刚出现的遮罩上，把浮层当场关掉（表现为键盘弹出但输入框不出现）。
-    this.commentPostStatus = '';
     this.renderVersion++;
   }
 
@@ -840,6 +851,20 @@ export struct GalleryDetailHostScene {
   }
 
   private jumpPreviewPage(pageIndex: number): void {
+    // F-268：本地页顶替预览时，翻页只换本地文件，不发网络。
+    // 断网时已下载的书翻第二页必然失败，用户看到的就是「本地明明有图却加载失败」。
+    if (this.previewLocalMode && this.detail.previewSet.length > 0) {
+      const localTotal = Math.max(1, Math.ceil(this.detail.previewSet.length / LOCAL_PREVIEW_PAGE_SIZE));
+      const localTarget = Math.max(0, Math.min(pageIndex, localTotal - 1));
+      this.previewPageSize = LOCAL_PREVIEW_PAGE_SIZE;
+      this.detail.previewPages = localTotal;
+      this.detailPreviewPager.setNextPageIndex(localTarget + 1);
+      this.visiblePreviews = selectPreviewPage(this.detail.previewSet, localTarget, LOCAL_PREVIEW_PAGE_SIZE);
+      this.previewJumpLoading = false;
+      this.detailStatus = 'Preview page ' + (localTarget + 1).toString() + '/' + localTotal.toString() + ' loaded';
+      this.renderVersion++;
+      return;
+    }
     const total = this.detail.previewPages;
     if (total <= 0) {
       this.detailStatus = 'Preview pages are unavailable';
@@ -1735,7 +1760,6 @@ export struct GalleryDetailHostScene {
     }
     const request = createSimilarGallerySearch(this.detail);
     if (request === null) {
-      // 标题、艺术家、上传者都取不到时原先直接 return，按钮点了像坏的。
       this.showBlockedDialog(uiText('No similar search available'),
         uiText('This gallery has no title, artist or uploader to build a similar search.'));
       return;
@@ -1930,6 +1954,11 @@ export struct GalleryDetailHostScene {
     if (this.previewJumpLoading) {
       return;
     }
+    // F-268：本地模式（云端拿不到、用本地页顶替）下没有「下一页」可拉，
+    // 走网络只会写一条失败。云端模式该标志为 false，加载更多照常。
+    if (this.previewLocalMode) {
+      return;
+    }
     const referer = this.detailRequestUrl.length > 0 ? this.detailRequestUrl : this.detailLink.referer;
     await this.detailPreviewPager.loadNext({
       client: this.client,
@@ -1974,7 +2003,6 @@ export struct GalleryDetailHostScene {
         this.detail = next;
         this.commentDraft = '';
         this.onDetailLoaded(this.detail);
-        this.commentBarVisible = false;
         this.showToast('Comment posted');
         this.renderVersion++;
       }
@@ -2116,7 +2144,6 @@ export struct GalleryDetailHostScene {
           this.jumpPreviewPage(pageIndex);
         },
         onComments: () => { this.openComments(); },
-        onWriteComment: () => { this.openCommentComposer(); },
         onVoteComment: (comment: GalleryComment, vote: number) => { this.voteDetailComment(comment, vote); },
         onOpenCommentGalleryLink: (url: string) => { this.openCommentGalleryLink(url); },
         onFavorite: () => { this.toggleFavoriteDetail(); },
@@ -2230,56 +2257,13 @@ export struct GalleryDetailHostScene {
         })
           .zIndex(60)
       }
-      if (this.commentBarVisible) {
-        Column() {
-          CommentComposer({
-            draft: this.commentDraft,
-            posting: this.commentPosting,
-            status: this.commentPostStatus,
-            onDraftChange: (value: string) => {
-              if (!this.commentPosting) {
-                this.commentDraft = value;
-                this.commentPostStatus = '';
-              }
-            },
-            onPost: () => {
-              this.postDetailComment();
-            }
-          })
-        }
-        .width('100%')
-        // 浮层位置自己算，不依赖系统 resize 是否生效：
-        // 系统把容器缩了多少（viewportHeight - containerHeightVp），就从键盘高度里扣掉多少；
-        // 没缩则全额补上 padding。两种情况输入条都正好落在键盘上沿。
-        .height('100%')
-        .justifyContent(FlexAlign.End)
-        .padding({
-          bottom: Math.max(0, this.keyboardHeightVp -
-            Math.max(0, this.viewportHeight - this.containerHeightVp))
-        })
-        // 点浮层空白处（输入框和发送按钮以外）收起评论栏；保护期防止打开的那次点击穿透
-        .onClick(() => {
-          if (!this.commentPosting && Date.now() - this.commentBarOpenedAtMs > 400) {
-            this.commentBarVisible = false;
-          }
-        })
-        .zIndex(70)
-      }
     }
     .width('100%')
     .height('100%')
-    // 豁免键盘避让 resize：系统 resize 用的高度可能滞后于真实键盘高度（实测容器缩到
-    // 旧键盘位置而新键盘更高），浮层会被压在键盘后。豁免后容器保持全屏高度，
-    // 浮层位置完全由 keyboardHeightChange 的真实值计算，无竞态。
-    .expandSafeArea([SafeAreaType.KEYBOARD])
     .onAreaChange((_oldArea: Area, newArea: Area) => {
       const h = newArea.height as number;
+      // 全屏高度只在无键盘干扰时记录（页面级键盘避让交给系统默认 resize）
       if (h > 0 && !Number.isNaN(h)) {
-        // 容器实时高度始终记录：浮层贴键盘的位置由它和键盘高度共同决定
-        this.containerHeightVp = h;
-      }
-      // 全屏高度只在键盘收起时记录，避免把「已被 resize 的可视区高度」当全屏高度二次相减
-      if (h > 0 && !Number.isNaN(h) && this.keyboardHeightVp <= 0) {
         this.viewportHeight = h;
       }
     })

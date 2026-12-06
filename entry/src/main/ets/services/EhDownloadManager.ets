@@ -20,12 +20,15 @@ import {
   downloadPageIndexes,
   downloadThreadLimit,
   readerPageImageCacheKey,
+  readerPageLegacyCacheKeys,
   readerPageReferer,
+  invalidateLocalPresence,
   getAbilityContext
 } from '../shared/AppRuntime';
 import { EhUrl } from './EhUrl';
 import { mergeGalleryPreviewSets } from './GalleryPreviewLoader';
 import { appLog } from './AppLogService';
+import { downloadPacingGuard } from './DownloadPacingGuard';
 import { hathQualityStore } from './HathQualityStore';
 import {
   DownloadNotificationText,
@@ -44,6 +47,10 @@ const DOWNLOAD_NOTIFICATION_TEMPLATE: string = 'downloadTemplate';
 const DOWNLOAD_NOTIFICATION_RETRY_DELAY_MS: number = 10000;
 const DOWNLOAD_WORKER_START_STAGGER_MS: number = 120;
 const DOWNLOAD_IMAGE_LIMIT_COOLDOWN_MS: number = 15 * 60 * 1000;
+// 页级重试全失败（速度为 0、节点全超时）时不直接收尾成「完成」：
+// 回到等待队列，按下面的间隔再来几轮，避免用户看到「没速度就自己关了」。
+const DOWNLOAD_MISSING_RETRY_ROUNDS: number = 3;
+const DOWNLOAD_MISSING_RETRY_DELAYS_MS: number[] = [15000, 30000, 60000];
 
 interface DownloadWorkerState {
   cursor: number;
@@ -138,6 +145,8 @@ export class EhDownloadManager {
   private backgroundRunning: boolean = false;
   private backgroundSuspended: boolean = false;
   private appInBackground: boolean = false;
+  // 启动/回前台补踢队列的一次性定时器：库状态是异步加载的，回调那一刻 items 可能还是空的。
+  private startupResumeTimer: number = -1;
   private notificationId: number = DOWNLOAD_NOTIFICATION_ID;
   private continuousTaskId: number = -1;
   private observerContext: common.UIAbilityContext | undefined = undefined;
@@ -150,6 +159,10 @@ export class EhDownloadManager {
   private notificationRetryAfter: number = 0;
   private quotaCooldownUntil: number = 0;
   private quotaResumeTimer: number = -1;
+  // 缺页自动重试：已重试轮数 / 最早可重试时间 / 排定的重试定时器。
+  private missingRetryRounds: Map<number, number> = new Map<number, number>();
+  private retryNotBefore: Map<number, number> = new Map<number, number>();
+  private retryResumeTimer: number = -1;
 
   private continuousTaskCancelCallback:
     (info: backgroundTaskManager.ContinuousTaskCancelInfo) => void =
@@ -208,6 +221,20 @@ export class EhDownloadManager {
     this.observerContext = context;
     this.registerContinuousTaskObservers(context);
     if (!this.isProcessing) {
+      // 进程重启（装包、系统回收）后队列只停在库里，没有任何人踢它：
+      // 实测装包后 5 条 Wait 一条都不动，要等用户手动切到下载页才启动。
+      // 用户主动停止的任务在 stopAll 里已改成 None，不会被这里拉起来。
+      // 库状态是异步加载的（回调这刻 items 可能还是空的），所以延迟 2.5 秒再判断一次。
+      if (!this.shouldStop && this.startupResumeTimer < 0) {
+        this.startupResumeTimer = setTimeout(() => {
+          this.startupResumeTimer = -1;
+          if (this.isProcessing || this.shouldStop || !this.hasWaitingDownloads()) {
+            return;
+          }
+          appLog.info(context, 'DownloadManager', 'Resume waiting queue on foreground');
+          this.runDownloadQueue(context);
+        }, 2500) as number;
+      }
       return;
     }
     const recovery = this.reconcileBackgroundTask(context).catch((error: Error) => {
@@ -255,14 +282,33 @@ export class EhDownloadManager {
     this.shouldStop = true;
     this.stoppedGids = [];
     this.cancelPageWorkerWaiters();
+    // 用户明确停止后不允许缺页重试再把它踢起来。
+    this.missingRetryRounds.clear();
+    this.retryNotBefore.clear();
+    if (this.retryResumeTimer >= 0) {
+      clearTimeout(this.retryResumeTimer);
+      this.retryResumeTimer = -1;
+    }
     ehDownloadStore.stopAll();
     this.publishStatus('Stopped waiting downloads');
+    // 停止必须落盘：ehDownloadStore.stopAll 只改内存状态，不写库。
+    // 不落盘的话进程一被杀，库里还是 Wait，启动续传会把它当成没跑完的任务重新拉起来。
+    this.persistStoppedState();
   }
 
   stopGallery(gid: number): void {
     this.addStoppedGid(gid);
     this.cancelPageWorkerWaiters(gid);
+    this.clearMissingRetry(gid);
     ehDownloadStore.stopGallery(gid);
+    this.persistStoppedState();
+  }
+
+  private persistStoppedState(): void {
+    const context = this.observerContext !== undefined ? this.observerContext : getAbilityContext();
+    if (context !== undefined) {
+      this.saveDownloads(context);
+    }
   }
 
   resumeGallery(gid: number): void {
@@ -346,6 +392,27 @@ export class EhDownloadManager {
     }
   }
 
+  // 队列里还有别的图册在等时，本任务少占一个槽位，把最后一个留给它们。
+  // 一条 1994 页的大档会把 10 个槽位全吃满（每页 4 次重试 + 30 秒超时），
+  // 缺 1~2 页的任务只能干等到它整轮跑完——实测超过 1 小时，界面全程「等待中 0 B/s」。
+  private workerCountFor(gid: number): number {
+    if (this.pageWorkerLimit <= 1) {
+      return this.pageWorkerLimit;
+    }
+    const items = ehDownloadStore.getItems();
+    for (let i = 0; i < items.length; i++) {
+      const other = items[i];
+      if (other.gid === gid || other.state !== DownloadState.Wait) {
+        continue;
+      }
+      if (this.activeGalleryGids.indexOf(other.gid) >= 0) {
+        continue;
+      }
+      return this.pageWorkerLimit - 1;
+    }
+    return this.pageWorkerLimit;
+  }
+
   private startNextQueuedGallery(context: common.UIAbilityContext): boolean {
     if (this.shouldStop || this.preparingGalleryGid >= 0 || this.isQuotaPaused()) {
       return false;
@@ -360,8 +427,44 @@ export class EhDownloadManager {
     }
     const queue = ehDownloadStore.getItems();
     let nextItem: DownloadInfo | null = null;
+    const now = Date.now();
+    // 第一遍：补页任务优先，且缺口小的先跑。
+    // 一次「补下缺页」经常同时排进缺 1 页的新书和缺上百页的历史大档；按库内顺序取，
+    // 大档会独占唯一的工作槽一小时以上，小缺口任务全程停在「等待中 0 B/s」。
+    let bestMissing = -1;
     for (let i = 0; i < queue.length; i++) {
-      if (queue[i].state === DownloadState.Wait && this.activeGalleryGids.indexOf(queue[i].gid) < 0) {
+      const candidate = queue[i];
+      if (candidate.state !== DownloadState.Wait || this.activeGalleryGids.indexOf(candidate.gid) >= 0) {
+        continue;
+      }
+      const notBefore = this.retryNotBefore.get(candidate.gid) ?? 0;
+      if (now < notBefore) {
+        continue;
+      }
+      if (candidate.finished <= 0) {
+        continue;
+      }
+      const candidateTotal = candidate.total > 0 ? candidate.total : candidate.pages;
+      if (candidateTotal <= 0) {
+        continue;
+      }
+      const candidateMissing = Math.max(0, candidateTotal - candidate.finished);
+      if (bestMissing < 0 || candidateMissing < bestMissing) {
+        bestMissing = candidateMissing;
+        nextItem = candidate;
+      }
+    }
+    // 第二遍：队列里没有补页任务时按库内顺序取，保持用户连点多本时的先后。
+    if (nextItem === null) {
+      for (let i = 0; i < queue.length; i++) {
+        if (queue[i].state !== DownloadState.Wait || this.activeGalleryGids.indexOf(queue[i].gid) >= 0) {
+          continue;
+        }
+        // 缺页自动重试的退避门：没到时间的不许立刻重跑，否则会变成死循环狂刷同一批失败页。
+        const notBefore = this.retryNotBefore.get(queue[i].gid) ?? 0;
+        if (now < notBefore) {
+          continue;
+        }
         nextItem = queue[i];
         break;
       }
@@ -369,6 +472,7 @@ export class EhDownloadManager {
     if (nextItem === null) {
       return false;
     }
+    this.retryNotBefore.delete(nextItem.gid);
 
     const nextGid = nextItem.gid;
     this.activeGalleryGids.push(nextGid);
@@ -416,6 +520,10 @@ export class EhDownloadManager {
     if (!this.shouldStop && this.hasWaitingDownloads() && this.startNextQueuedGallery(context)) {
       return;
     }
+    // 还有任务在退避等待（缺页自动重试）时队列不算跑空：等定时器到点再踢一次。
+    if (!this.shouldStop && this.armMissingRetry(context)) {
+      return;
+    }
     // 队列跑空：串行补下载模式到此结束，恢复用户平时的并发策略。
     this.serialResume = false;
     if (this.queueCompletionResolve !== null) {
@@ -423,6 +531,38 @@ export class EhDownloadManager {
       this.queueCompletionResolve = null;
       resolve();
     }
+  }
+
+  // 排一轮缺页重试的定时器；没有待重试的任务则返回 false（队列可以正常收尾）。
+  private armMissingRetry(context: common.UIAbilityContext): boolean {
+    const now = Date.now();
+    let earliest = 0;
+    this.retryNotBefore.forEach((ts: number, _gid: number) => {
+      if (ts > now && (earliest === 0 || ts < earliest)) {
+        earliest = ts;
+      }
+    });
+    if (earliest === 0) {
+      return false;
+    }
+    if (this.retryResumeTimer >= 0) {
+      return true;
+    }
+    this.retryResumeTimer = setTimeout(() => {
+      this.retryResumeTimer = -1;
+      if (this.shouldStop) {
+        return;
+      }
+      if (!this.startNextQueuedGallery(context)) {
+        this.finishQueueIfIdle(context);
+      }
+    }, Math.max(0, earliest - now)) as number;
+    return true;
+  }
+
+  private clearMissingRetry(gid: number): void {
+    this.missingRetryRounds.delete(gid);
+    this.retryNotBefore.delete(gid);
   }
 
   private async downloadOne(context: common.UIAbilityContext, item: DownloadInfo): Promise<void> {
@@ -443,12 +583,22 @@ export class EhDownloadManager {
       const existingDownloadDirectory = ehDownloadFileStore.findExistingGalleryDirectory(context, item);
       ehDownloadStore.updateGallery(detail);
       const total = Math.max(detail.pages, detail.previewSet.length);
+      // 取证：详情声称的总页数、实际拿到的预览条数、预览分页数三者可能不一致。
+      // 若 previews < pages，末尾页拿不到 pageUrl 就永远下不了（下载索引区间按预览长度生成）。
+      appLog.info(context, 'DownloadManager', 'PageCount gid=' + item.gid.toString() +
+        ' pages=' + detail.pages.toString() + ' previews=' + detail.previewSet.length.toString() +
+        ' previewPages=' + detail.previewPages.toString() + ' total=' + total.toString());
       const downloadDirectory = ehDownloadFileStore.prepareGallery(context, detail, existingDownloadDirectory);
       ehDownloadStore.setStorage(item.gid, downloadDirectory, 0);
+      // F-264：目录刚建出来，presence 缓存里的「无本地目录」结论立即过期，
+      // 否则下完切回列表仍按旧缓存判成文件缺失。
+      invalidateLocalPresence(item.gid);
 
       let finished = 0;
       let fileSize = ehDownloadFileStore.directorySizeByPath(downloadDirectory);
-      for (let i = 0; i < detail.previewSet.length; i++) {
+      // 统计上限必须是 total，不是 previewSet.length：多页画廊只返回前若干张预览，
+      // 用预览长度会让末尾的页永远不参与计数（实测 87 页图册：目录 86 张，只报 85）。
+      for (let i = 0; i < total; i++) {
         const path = ehDownloadFileStore.findPageImage(context, detail, i, downloadDirectory);
         if (path.length > 0 && !await readerPageSourceGuard.isPreview(context, path, detail.previewSet[i],
           detail.previewSet, detailResult.url)) {
@@ -464,7 +614,9 @@ export class EhDownloadManager {
       await this.publishProgress(item, finished, total);
       if (total > 0 && finished >= total) {
         ehDownloadStore.setState(item.gid, DownloadState.Finish);
+        ehDownloadStore.setMissingPages(item.gid, 0);
         ehDownloadStore.setTransfer(item.gid, 0, 0);
+        this.clearMissingRetry(item.gid);
         this.publishStatus('Download finished: ' + item.title);
         this.saveDownloads(context);
         return;
@@ -474,7 +626,16 @@ export class EhDownloadManager {
         this.saveDownloads(context);
       }
 
-      const pageIndexes = downloadPageIndexes(detail.previewSet.length);
+      // 下载区间上限取「总页数」与「实际预览条数」的较小值：
+      // 正常情况下 loadCompleteDownloadDetail 会把所有预览分页拉全（实测 87/87、1278/1278），
+      // 两者相等；万一预览短了，提前收窄总比让 worker 取到 undefined 崩掉好，并留一条痕迹。
+      const schedulablePages = Math.min(total, detail.previewSet.length);
+      if (schedulablePages < total) {
+        appLog.warn(context, 'DownloadManager', 'Preview shortfall gid=' + item.gid.toString() +
+          ' previews=' + detail.previewSet.length.toString() + ' < pages=' + total.toString() +
+          ', tail pages cannot be scheduled');
+      }
+      const pageIndexes = downloadPageIndexes(schedulablePages);
       const workerState: DownloadWorkerState = {
         cursor: 0,
         finished: finished,
@@ -489,7 +650,7 @@ export class EhDownloadManager {
         failedMessage: '',
         failedPageCount: 0
       };
-      const workerCount = this.pageWorkerLimit;
+      const workerCount = this.workerCountFor(item.gid);
       const tasks: Promise<void>[] = [];
       workerState.speedTimer = setInterval(() => {
         // 原来每秒无条件 force 刷新一次，窗口早被上一次清零，算出来必然是 0，
@@ -531,16 +692,60 @@ export class EhDownloadManager {
         throw new Error(workerState.failedMessage);
       }
 
+      // 修复：以前无论缺多少页，这里都无条件 setState(Finish) 并把进度写成 total/total，
+      // 页级失败（4 次重试全挂）被彻底掩盖——界面显示 139/139，实际只有 129 张。
+      // 现在按真实成功页数写进度，并记录缺页数，由下载页提示「缺 N 页」。
+      const missingPages = Math.max(0, total - workerState.finished);
+      const retryRound = this.missingRetryRounds.get(item.gid) ?? 0;
+      // 缺页且还有重试机会：不要立刻收尾成 Finish。原来这里无条件 Finish，
+      // 状态行随之整段消失——速度 0 的任务看起来就是「没速度就自己关了」。
+      // 现在回到等待队列，退避后再跑一轮（downloadOne 会跳过已有页，只补缺的）。
+      if (missingPages > 0 && retryRound < DOWNLOAD_MISSING_RETRY_ROUNDS &&
+        !this.shouldStop && !this.isStopped(item.gid)) {
+        const delayMs = DOWNLOAD_MISSING_RETRY_DELAYS_MS[
+          Math.min(retryRound, DOWNLOAD_MISSING_RETRY_DELAYS_MS.length - 1)];
+        this.missingRetryRounds.set(item.gid, retryRound + 1);
+        this.retryNotBefore.set(item.gid, Date.now() + delayMs);
+        ehDownloadStore.setProgress(item.gid, workerState.finished, total,
+          workerState.finished * DOWNLOAD_PAGE_PROGRESS_SCALE);
+        ehDownloadStore.setMissingPages(item.gid, missingPages);
+        ehDownloadStore.setStorage(item.gid, downloadDirectory, workerState.fileSize);
+        ehDownloadStore.setTransfer(item.gid, 0, 0);
+        ehDownloadStore.setState(item.gid, DownloadState.Wait);
+        const retryNote = 'Download stalled: ' + missingPages.toString() + '/' + total.toString() +
+          ' missing, retry ' + (retryRound + 1).toString() + '/' +
+          DOWNLOAD_MISSING_RETRY_ROUNDS.toString() + ' in ' +
+          Math.round(delayMs / 1000).toString() + 's, gid=' + item.gid.toString() +
+          ', failedPageCount=' + workerState.failedPageCount.toString();
+        this.publishStatus(retryNote);
+        appLog.warn(context, 'DownloadManager', retryNote);
+        this.saveDownloads(context);
+        return;
+      }
+      if (missingPages === 0) {
+        this.clearMissingRetry(item.gid);
+      }
       ehDownloadStore.setState(item.gid, DownloadState.Finish);
-      ehDownloadStore.setProgress(item.gid, total, total, total * DOWNLOAD_PAGE_PROGRESS_SCALE);
+      ehDownloadStore.setProgress(item.gid, workerState.finished, total,
+        workerState.finished * DOWNLOAD_PAGE_PROGRESS_SCALE);
+      ehDownloadStore.setMissingPages(item.gid, missingPages);
       ehDownloadStore.setStorage(item.gid, downloadDirectory, workerState.fileSize);
       ehDownloadStore.setTransfer(item.gid, 0, 0);
-      this.publishStatus('Download finished: ' + item.title);
+      if (missingPages > 0) {
+        const note = 'Download incomplete: ' + missingPages.toString() + ' of ' + total.toString() +
+          ' pages missing after ' + retryRound.toString() + ' retries, gid=' + item.gid.toString() +
+          ', failedPageCount=' + workerState.failedPageCount.toString();
+        this.publishStatus(note);
+        appLog.warn(context, 'DownloadManager', note);
+      } else {
+        this.publishStatus('Download finished: ' + item.title);
+      }
       if (this.activeGalleryGids.length <= 1) {
         await this.finishProgressNotificationUpdates();
       }
       await publishDownloadResultNotification(context, DOWNLOAD_RESULT_NOTIFICATION_ID, item.title,
-        'Download completed');
+        missingPages > 0 ? 'Download incomplete: ' + missingPages.toString() + ' pages missing' :
+          'Download completed');
       this.saveDownloads(context);
     } catch (error) {
       const message = String(error);
@@ -597,7 +802,10 @@ export class EhDownloadManager {
         if (this.shouldStop || this.isStopped(item.gid)) {
           return;
         }
+        // F-178：全局节流 + 封禁暂停。所有页面请求在这里排队，避免把 IP 打到限速阈值。
+        await downloadPacingGuard.waitTurn();
         const downloaded = await this.downloadPageWithRetry(context, item, detail, detailUrl, pageIndex, total, state);
+        downloadPacingGuard.noteSuccess();
         const savedPath = existingPath.length > 0 ?
           await readerPageSourceGuard.repairDownload(existingPath, downloaded.cachedPath) :
           ehDownloadFileStore.savePageImage(context, detail, downloaded.page, pageIndex,
@@ -753,7 +961,10 @@ export class EhDownloadManager {
     }
 
     const cacheKey = readerPageImageCacheKey(page, page.originImageUrl.length > 0 && imageUrl === page.originImageUrl);
-    let existingCachedPath = readerImageCache.getCachedPath(context, imageUrl, cacheKey);
+    // F-261：同一页在旧 key 方案下可能已有缓存（pageUrl + '#image' / '#origin'），
+    // 先按别名探测命中直接复用，缓存有图就不必再联网——「点补下」因此可 0 流量补齐。
+    const legacyCacheKeys = readerPageLegacyCacheKeys(page);
+    let existingCachedPath = readerImageCache.getCachedPath(context, imageUrl, cacheKey, legacyCacheKeys);
     if (existingCachedPath.length > 0 && await readerPageSourceGuard.isPreview(context, existingCachedPath,
       preview, detail.previewSet, detailUrl)) {
       readerImageCache.removeCached(context, imageUrl, cacheKey);
@@ -770,7 +981,8 @@ export class EhDownloadManager {
     if (cachedPath.length === 0) {
       try {
         cachedPath = await readerImageCache.ensureCached(context, imageUrl, page.pageUrl,
-          IMAGE_DOWNLOAD_PRIORITY_DOWNLOAD, onProgress, cacheKey, { retryLimit: DOWNLOAD_IMAGE_RETRY_LIMIT });
+          IMAGE_DOWNLOAD_PRIORITY_DOWNLOAD, onProgress, cacheKey,
+          { retryLimit: DOWNLOAD_IMAGE_RETRY_LIMIT }, legacyCacheKeys);
       } catch (error) {
         throw new DownloadImageError(String(error), page);
       }

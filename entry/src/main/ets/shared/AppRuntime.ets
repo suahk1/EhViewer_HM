@@ -25,6 +25,7 @@ import {
   ImageDownloadOptions,
   IMAGE_DOWNLOAD_PRIORITY_BACKGROUND,
   IMAGE_DOWNLOAD_PRIORITY_READER,
+  normalizeImageCacheUrl,
   readerImageCache,
 } from '../services/ReaderImageCache';
 import { previewThumbnailCache } from '../services/PreviewThumbnailCache';
@@ -143,7 +144,17 @@ interface ThumbnailReadyDelivery {
 
 const THUMBNAIL_READY_BATCH_SIZE: number = 1;
 const THUMBNAIL_READY_BATCH_DELAY_MS: number = 48;
-// 3 次：①正常选路(DoH→系统DNS) ②内置 hosts IP 直连(DNS 全灭回退) ③再来一轮正常
+// F-206：缩略图只跑一轮。第 1 轮内部已经依次试过 DoH→系统 DNS→内置 hosts IP→裸 TLS 四路，
+// 再重复整轮只是让列表封面多等两倍时间（实测单张可到 6 分钟）。失败由卡片上的「重试」兜。
+//
+// 2026-11-28 复核：一轮在丢包线路上成功率约 84%（25 张挂 4 张），挂掉的封面在列表里
+// 就是一块空白。恢复成两轮，第二轮只给 5s 连接 / 8s 读，靠换一次解析结果兜住偶发丢包，
+// 最坏等待仍控制在 20s 量级。
+//
+// 2026-11-28 22:17 真机复核（真机A，华为路由）：两轮 × 18s 连接超时在刷新后
+// 让 6 张封面同时白等，整屏 40 秒才出图。改为三轮 × 10s，并把重试按 attempt
+// 轮换内置 IP（NetworkConfig.builtInHostPlanForUrl 的 preferIndex），
+// 单个槽位最长占用从 36s 降到 30s，且多数图第二轮就回来，队列周转明显变快。
 const THUMBNAIL_RETRY_LIMIT: number = 3;
 const THUMBNAIL_READY_QUEUE: ThumbnailReadyDelivery[] = [];
 let thumbnailReadyScheduled: boolean = false;
@@ -187,7 +198,23 @@ export enum SettingsPanel {
 }
 
 // 仅用于自动化测试：通过 aa start --ps debug_panel=<name> 直达指定设置面板。
+export const DEBUG_ACTION_KEY = 'debug_action_key';
+// F-144：debug_action 的进程级直通变量——AppStorage 在 Ability 与页面间传值不可靠。
+export class DebugActionHolder {
+  value: string = '';
+  // --ps debug_target=<gid 或 URL>：给取证动作指定对象，避免依赖界面上选中了什么。
+  target: string = '';
+}
+export const pendingDebugAction = new DebugActionHolder();
+// F-175：查重面板可见性持久化 key（侧滑返回后恢复面板）。
+export const DEDUPE_PANEL_VISIBLE_KEY = 'dedupe_panel_visible';
+// F-175：查重分组结果持久化 key（gid 分组 JSON，组件重建时恢复）。
+export const DEDUPE_GROUPS_GIDS_KEY = 'dedupe_groups_gids';
 export const DEBUG_SETTINGS_PANEL_KEY: string = 'debug.settingsPanel';
+// F-161：dock 重复点击当前 tab 的信号——写入 'reselect'，由当前场景自行判定：
+// 停在详情/弹层时退回列表（列表保留原位置），已在列表根部时刷新第一页并回顶。
+export const LIST_SCROLL_COMMAND_KEY: string = 'listScrollCommand';
+export const LIST_SCROLL_COMMAND_REVISION_KEY: string = 'listScrollCommandRevision';
 
 export function settingsPanelFromName(name: string): SettingsPanel | undefined {
   switch (name) {
@@ -1085,20 +1112,247 @@ export enum DownloadDisplayState {
   Missing = 'missing'
 }
 
+// F-174：本地事实判定——记录能不能在本机读到图，以「下载根里有没有这个目录」为准。
+// F-176 修正：只看 archiveUri 会把换机/迁移后未绑定的记录全判成缺失（导出时
+// archiveUri 被清空，重新绑定本来只在导入/对账时才发生），列表于是集体报
+// 「文件缺失」——用户看到的正是「本地文件全丢了」。现在 archiveUri 失效时
+// 按 gid/标题回下载根解析（走缓存索引，逐行 O(1)）。
+// F-181：目录名带真实 gid 且归别的记录所有时，不能算「本机有这份图」——
+// 否则两条记录共享一份图片：页数对不上、点进去看到的是另一本。
+function resolvedDirectoryBelongsToOther(gid: number, directory: string): boolean {
+  if (directory.length === 0) {
+    return false;
+  }
+  const base = directory.substring(directory.lastIndexOf('/') + 1);
+  const match = /^(\d{4,})[-_\s]/.exec(base);
+  if (match === null) {
+    return false;
+  }
+  const dirGid = Number.parseInt(match[1], 10);
+  if (Number.isNaN(dirGid) || dirGid <= 0 || dirGid === gid) {
+    return false;
+  }
+  // F-185：只有「另一条记录真的绑着这个目录」才算别人的。
+  // 原来用「库里有这个 gid 的记录」判断，把本地导入记录的合法绑定全判死了：
+  // 本地图册是合成 gid（73 亿段），目录名却是真实 gid，而那条云端记录也存在，
+  // 于是本地模式整个消失、全变成文件缺失（真机A 上就是这样被打坏的）。
+  const items: DownloadInfo[] = ehDownloadStore.getItems();
+  for (let i = 0; i < items.length; i++) {
+    if (items[i].gid !== gid && items[i].archiveUri === directory) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// F-182：显示层判定加短缓存。列表一次渲染会对同一条记录问好几遍，
+// 每问一次都要 accessSync + statSync（96 个目录 × 424 条），打开下载页就卡。
+interface LocalPresenceEntry {
+  absent: boolean;
+  at: number;
+}
+
+// F-264：15 秒 TTL 在真实节奏下必然过期——用户隔几分钟再点 dock「下载」，
+// 392 条全部 miss，build 阶段同步跑 392 次 resolveLocalDirectoryFast
+// （accessSync + stat），阻塞约 300ms，首卡 108ms → 409~1278ms。
+// 改成事件驱动失效：目录/记录变化时显式清缓存，时间只做 10 分钟兜底
+// （防系统文件管理器手删后永久不可见）。过期也不再阻塞渲染，先返回旧值再异步复核。
+const LOCAL_PRESENCE_FALLBACK_TTL_MS: number = 600000;
+const localPresenceCache: Map<number, LocalPresenceEntry> = new Map<number, LocalPresenceEntry>();
+let knownGidSet: Set<number> | null = null;
+let knownGidSetAt: number = 0;
+let presenceRefreshScheduled: boolean = false;
+let presenceRefreshRunning: boolean = false;
+let presenceRevisionCounter: number = 0;
+
+export const LOCAL_PRESENCE_REVISION_KEY: string = 'ehviewer_local_presence_revision';
+
+function bumpPresenceRevision(): void {
+  presenceRevisionCounter++;
+  try {
+    AppStorage.setOrCreate<number>(LOCAL_PRESENCE_REVISION_KEY, presenceRevisionCounter);
+  } catch (error) {
+    // AppStorage 在极端时机（Ability 未就绪）不可用时忽略：缓存本身已更新，
+    // 下次进页面重建时会读到新值。
+  }
+}
+
+export function invalidateLocalPresence(gid: number): void {
+  localPresenceCache.delete(gid);
+  bumpPresenceRevision();
+}
+
+export function invalidateAllLocalPresence(): void {
+  localPresenceCache.clear();
+  knownGidSet = null;
+  knownGidSetAt = 0;
+  bumpPresenceRevision();
+}
+
+function knownGidLookup(gid: number): boolean {
+  if (knownGidSet === null || Date.now() - knownGidSetAt > LOCAL_PRESENCE_FALLBACK_TTL_MS) {
+    const set = new Set<number>();
+    const items: DownloadInfo[] = ehDownloadStore.getItems();
+    for (let i = 0; i < items.length; i++) {
+      set.add(items[i].gid);
+    }
+    knownGidSet = set;
+    knownGidSetAt = Date.now();
+  }
+  return knownGidSet.has(gid);
+}
+
+// 性能计数：下载页每次打开会打一行，用于定位卡顿来源。
+let presenceCallCount: number = 0;
+let presenceCostMs: number = 0;
+let presenceMissCount: number = 0;
+
+export function resetPresenceStats(): void {
+  presenceCallCount = 0;
+  presenceCostMs = 0;
+  presenceMissCount = 0;
+}
+
+export function presenceStatsText(): string {
+  return 'presence calls=' + presenceCallCount.toString() + ' miss=' + presenceMissCount.toString() +
+    ' cost=' + presenceCostMs.toString() + 'ms';
+}
+
+
+// 预热：启动后在后台把列表判定跑一遍，用户点进下载页时全部命中缓存。
+export function prewarmLocalPresence(): void {
+  setTimeout(() => {
+    refreshLocalPresenceAsync();
+  }, 1200);
+}
+
+// F-264：异步分批复核，不占主线程。每批 40 条，批间让出事件循环。
+export function refreshLocalPresenceAsync(): void {
+  if (presenceRefreshRunning) {
+    return;
+  }
+  const context = getAbilityContext();
+  if (context === undefined) {
+    return;
+  }
+  presenceRefreshRunning = true;
+  const items: DownloadInfo[] = ehDownloadStore.getItems();
+  let index = 0;
+  let changed = 0;
+  const batch = (): void => {
+    const end = Math.min(items.length, index + 40);
+    for (; index < end; index++) {
+      const item = items[index];
+      const absent = resolvePresenceNow(item);
+      const prev = localPresenceCache.get(item.gid);
+      if (prev === undefined || prev.absent !== absent) {
+        changed++;
+        bumpPresenceRevision();
+      }
+      localPresenceCache.set(item.gid, { absent: absent, at: Date.now() });
+    }
+    if (index < items.length) {
+      setTimeout(batch, 0);
+      return;
+    }
+    presenceRefreshRunning = false;
+    console.info('[DownloadPerf] presence refresh items=' + items.length.toString() +
+      ' changed=' + changed.toString());
+  };
+  setTimeout(batch, 0);
+}
+
+function schedulePresenceRefresh(): void {
+  if (presenceRefreshScheduled || presenceRefreshRunning) {
+    return;
+  }
+  presenceRefreshScheduled = true;
+  setTimeout(() => {
+    presenceRefreshScheduled = false;
+    refreshLocalPresenceAsync();
+  }, 600);
+}
+
+export function isLocalDataAbsent(item: DownloadInfo): boolean {
+  const startedAt = Date.now();
+  const result = isLocalDataAbsentInner(item);
+  presenceCallCount++;
+  presenceCostMs += Date.now() - startedAt;
+  return result;
+}
+
+function isLocalDataAbsentInner(item: DownloadInfo): boolean {
+  const cached = localPresenceCache.get(item.gid);
+  if (cached !== undefined) {
+    // F-264：命中即返回，哪怕已过兜底 TTL。过期只安排一次异步复核，
+    // 绝不在渲染热路径上重算——否则一次进页就是 392 次同步 stat。
+    if (Date.now() - cached.at >= LOCAL_PRESENCE_FALLBACK_TTL_MS) {
+      schedulePresenceRefresh();
+    }
+    return cached.absent;
+  }
+  presenceMissCount++;
+  const absent = resolvePresenceNow(item);
+  localPresenceCache.set(item.gid, { absent: absent, at: Date.now() });
+  return absent;
+}
+
+function resolvePresenceNow(item: DownloadInfo): boolean {
+  const uri = item.archiveUri ?? '';
+  const context = getAbilityContext();
+  if (context !== undefined) {
+    const resolved = ehDownloadFileStore.resolveLocalDirectoryFast(context, item.gid, item.title, uri);
+    let absent = resolved.length === 0;
+    if (!absent && resolved !== uri) {
+      absent = resolvedDirectoryBelongsToOther(item.gid, resolved);
+    }
+    return absent;
+  }
+  if (uri.length === 0) {
+    return true;
+  }
+  try {
+    return !fs.accessSync(uri);
+  } catch (_error) {
+    return true;
+  }
+}
+
 export function downloadDisplayState(item: DownloadInfo | null): DownloadDisplayState {
   if (item === null) {
     return DownloadDisplayState.None;
   }
   const total = item.total > 0 ? item.total : item.pages;
-  if (item.state === DownloadState.Missing) {
+  // F-174：本地事实优先——archiveUri 空说明本机没有文件，无论 state 缓存
+  // 写的是什么（Finish/Waiting），都不能显示「已下载」。
+  if (isLocalDataAbsent(item)) {
+    if (item.state === DownloadState.Downloading) {
+      return DownloadDisplayState.Active;
+    }
+    // F-174（用户定稿）：本地没有文件 + 云端身份有效 → 直接「等待中」，
+    // 点击即可重新下载；连云端身份都没有 → 文件缺失（真死壳）。
+    if ((item.token ?? '').length > 0) {
+      return DownloadDisplayState.Queued;
+    }
     return DownloadDisplayState.Missing;
+  }
+  if (item.state === DownloadState.Missing) {
+    // F-176：本地文件其实在（绑定被自愈/对账补回）时不能继续报「文件缺失」——
+    // 按已知页数归位：下满=完成，下了一半=失败（可续传），一张没下=等待中。
+    if (total > 0 && item.finished >= total) {
+      return DownloadDisplayState.Done;
+    }
+    return item.finished > 0 ? DownloadDisplayState.Failed : DownloadDisplayState.Queued;
   }
   if (item.state === DownloadState.Downloading) {
     return DownloadDisplayState.Active;
   }
   // 配额保护会把已经下满的任务改标成 failed/wait，页数够了就是完成，
   // 这一条以前只有「点进去能读」知道，列表和汇总都不知道。
-  if (item.state === DownloadState.Finish || (total > 0 && item.finished >= total)) {
+  // F-269：Finish 不等于下满。只按 state 判会把「3/139 但 state=Finish」也标成
+  // 已下载，详情按钮与列表徽标（downloadPagesComplete）对不上。页数够、或页数未知
+  // （本地图档 total<=0）才算完成；缺页的落回 Failed/Queued，点一下能接着补。
+  if ((total > 0 && item.finished >= total) || (item.state === DownloadState.Finish && total <= 0)) {
     return DownloadDisplayState.Done;
   }
   if (item.state === DownloadState.Failed) {
@@ -1353,6 +1607,11 @@ export function launchRouteFromSetting(value: string): GalleryRoute {
   if (value === 'Favorites') {
     return GalleryRoute.Favorites;
   }
+  // F-159：启动直达下载页——dock 有下载 tab（GalleryRoute.Downloads 一直存在），
+  // 但启动页面选项与路由映射当初漏了这一项，补上。
+  if (value === 'Downloads') {
+    return GalleryRoute.Downloads;
+  }
   return GalleryRoute.Home;
 }
 
@@ -1394,7 +1653,17 @@ function sourceSettingsRows(panel: SettingsPanel, themeName: string, entries: Se
       staticSettingsRow('u_config', 'UConfig', 'Account configuration page, requires sign in', '', 'navigation'),
       optionSettingsRow('use_account_default_filter', 'Use account filters', 'Use filtering options captured from UConfig', entries, ON_OFF_OPTIONS),
       staticSettingsRow('my_tags', 'My Tags', 'Manage watched and hidden tags, requires sign in', '', 'navigation'),
-      optionSettingsRow('launch_page', 'Launch page', 'Default start scene after warnings and sign-in checks', entries, ['Homepage', 'Subscription', 'What\'s Hot', 'Favorites']),
+      optionSettingsRow('launch_page', 'Launch page', 'Default start scene after warnings and sign-in checks', entries, ['Homepage', 'Subscription', 'What\'s Hot', 'Favorites', 'Downloads']),
+      // F-198：底坞布局。Fixed = 现在这套固定四项；Custom = 8 个页面自选 4 个并排序。
+      optionSettingsRow('dock_mode', 'Dock layout',
+        'Fixed: the dock keeps the default four pages. Custom: choose which four pages stay on the dock',
+        entries, ['Fixed', 'Custom']),
+      settingEntryValue(entries, 'dock_mode', 'Fixed') === 'Custom' ?
+        staticSettingsRow('dock_items', 'Dock items',
+          'Tap two items to swap them, or hold and drag to reorder. The first four sit on the dock, the rest move into More',
+          '', 'navigation') :
+        staticSettingsRow('dock_items_hint', 'Dock items',
+          'Set Dock layout to Custom to change the dock pages', '', 'navigation'),
       optionSettingsRow('list_mode', 'List mode', 'Choose detail, thumbnail or extended gallery cards', entries, ['Detail', 'Thumb', 'Extended'])
     ];
     if (listMode === 'Thumb') {
@@ -1407,6 +1676,7 @@ function sourceSettingsRows(panel: SettingsPanel, themeName: string, entries: Se
     } else {
       rows.push(optionSettingsRow('detail_size', 'Detail size', 'Gallery card size in detail and extended modes', entries,
         ['Compact', 'Medium', 'Loose']));
+    // F-150b：本地详情页预览列数可调（Auto=按宽度自适应，默认 3 的老行为）。
     }
     rows.push(
       optionSettingsRow(HISTORY_INFO_SIZE_KEY, 'History size', 'Maximum stored gallery history records',
@@ -1492,6 +1762,10 @@ function sourceSettingsRows(panel: SettingsPanel, themeName: string, entries: Se
       REMOTE_STORAGE_PURPOSE_DOWNLOADS) !== null ? ['App files', 'Downloads', 'Remote server'] :
       ['App files', 'Downloads'];
     return [
+      // F-151：归属移到「界面」面板（行定义留在此处供行池取用）。
+      optionSettingsRow('detail_preview_columns', '详情预览列数',
+        '详情页底部预览的每行列数',
+        entries, ['2', '3', '4', '5', '6']),
       optionSettingsRow('download_location', 'Download location',
         'App files, public Downloads, or a configured remote storage server',
         entries, downloadLocationOptions),
@@ -1506,7 +1780,8 @@ function sourceSettingsRows(panel: SettingsPanel, themeName: string, entries: Se
         ['Auto', '780x', '1280x', '1600x', '2400x', 'Original']),
       optionSettingsRow('download_origin_image', 'Download original image', 'Prefer original files when available', entries, ON_OFF_OPTIONS),
       optionSettingsRow('download_timeout', 'Download timeout', 'Network timeout for image tasks', entries, ['15s', '30s', '60s', '120s']),
-      optionSettingsRow('download_order_asc', 'Download order ascending', 'Store pages in ascending page order', entries, ON_OFF_OPTIONS),
+      optionSettingsRow('hide_download_from_gallery', 'Hide from gallery',
+        'Downloaded galleries are not shown in the system album', entries, ON_OFF_OPTIONS),
       optionSettingsRow('download_order_asc', 'Download order ascending', 'Store pages in ascending page order', entries, ON_OFF_OPTIONS)
     ];
   }
@@ -1519,6 +1794,8 @@ function sourceSettingsRows(panel: SettingsPanel, themeName: string, entries: Se
       optionSettingsRow('save_parse_error_body', 'Save parse error body', 'Persist parser failures for debugging', entries, ON_OFF_OPTIONS),
       optionSettingsRow('save_crash_log', 'Save crash log', 'Persist app errors and debug messages locally', entries, ON_OFF_OPTIONS),
       staticSettingsRow('clear_app_log', 'Clear saved log', 'Delete the local app log file', 'Clear', 'action'),
+      staticSettingsRow('background_keep_alive', 'Background keep-alive',
+        'Why the app reloads after staying in background, and how to reduce it', 'How to', 'action'),
       staticSettingsRow('restore_default_settings', 'Restore default settings',
         'Reset all options to factory defaults; cookies, downloads and history are not affected', 'Restore', 'action')
     ];
@@ -1661,17 +1938,19 @@ function sourceSettingsRows(panel: SettingsPanel, themeName: string, entries: Se
     rows.push(optionSettingsRow('domain_fronting', 'Domain fronting', 'Bypass SNI blocking using built-in host fronting; restart the app after changing', entries, ON_OFF_OPTIONS));
     rows.push(optionSettingsRow('auto_direct_connection', 'Direct connection check', 'Use direct connection when the selected site responds within 5s', entries, ON_OFF_OPTIONS));
     // 数据相关的四个动作原来在「下载」面板，导入/导出时要在两处来回找，统一收到这里。
-    rows.push(staticSettingsRow('restore_download_items', 'Scan download folder',
-      'Register what is already on disk without contacting the server and unpack downloaded ZIP archives; for cloud matching use Import local folder',
+    rows.push(staticSettingsRow('import_zip_archives', 'Import ZIP archives',
+      'Unpack EhViewer_downloads ZIP archives placed next to the download folder, or pick any folder of ZIP archives; for disk registration use the download page scan',
       'Run', 'action'));
-    rows.push(staticSettingsRow('import_local_folder', 'Import local folder',
+    rows.push(staticSettingsRow('import_local_folder', '扫描',
       'Pick a folder and scan the galleries inside; galleries the server does not know are kept as local entries',
+      'Run', 'action'));
+    // F-151：与 FAB「重新匹配」同一功能同一弹窗——点击跳下载页执行（本地+云端校验、
+    // 回写身份、刷新列表一体），设置页不再弹阻塞窗。
+    rows.push(staticSettingsRow('rematch_download', '重新匹配',
+      '本地与云端记录一起校验：找回无身份图册的云端凭证、核对纯云端记录、回写资料并刷新列表',
       'Run', 'action'));
     rows.push(staticSettingsRow('clear_search_history', 'Clear search history',
       'Delete the keywords saved under the search box', 'Run', 'action'));
-    rows.push(staticSettingsRow('verify_cloud_state', 'Verify cloud records',
-      'Check whether cloud-only records still exist on the server; removed ones are marked in red',
-      'Run', 'action'));
     rows.push(staticSettingsRow('clean_redundancy', 'Clean redundancy',
       'Merge duplicate records and folders, then delete folders no record points to',
       downloadRedundancyText, 'action'));
@@ -1720,7 +1999,8 @@ const SETTINGS_LAYOUT: Record<string, string[]> = {
   ],
   'ui': [
     'launch_page', 'list_mode', 'thumb_size', 'show_gallery_rating', 'show_gallery_language',
-    'detail_size', 'show_jpn_title', 'show_gallery_pages', 'split_screen_mode',
+    'dock_mode', 'dock_items',
+    'detail_size', 'detail_preview_columns', 'show_jpn_title', 'show_gallery_pages', 'split_screen_mode',
     'display_mode', 'theme_color', 'app_language'
   ],
   'read': [
@@ -1735,7 +2015,7 @@ const SETTINGS_LAYOUT: Record<string, string[]> = {
   'download': [
     'download_location', 'remote_storage', 'remote_sync_wifi_only', 'download_thread',
     'preload_image', 'image_size', 'download_origin_image', 'download_timeout',
-    'download_order_asc',
+    'download_order_asc', 'hide_download_from_gallery',
   ],
   'translation': [
     'translation_buttons_enabled', 'reader_translation_enabled', 'show_tag_translations',
@@ -1756,8 +2036,8 @@ const SETTINGS_LAYOUT: Record<string, string[]> = {
     // 放到「历史记录数量」下面，与它属于同一类数据。
     'pattern_protection', 'enable_secure', 'history_info_size', 'clear_search_history',
     'clear_download_path_cache',
-    'clear_memory_cache', 'read_cache_size', 'restore_download_items', 'import_local_folder',
-    'verify_cloud_state', 'clean_redundancy', 'export_data', 'import_data', 'wifi_transfer',
+    'clear_memory_cache', 'read_cache_size', 'import_zip_archives', 'import_local_folder',
+    'rematch_download', 'clean_redundancy', 'export_data', 'import_data', 'wifi_transfer',
   ],
   'network': [
     'cellular_network_warning', 'proxy_settings', 'network_diagnostics', 'built_in_hosts',
@@ -1774,7 +2054,28 @@ const SETTINGS_LAYOUT: Record<string, string[]> = {
   ]
 };
 
+let settingsRowsCostTotalMs: number = 0;
+let settingsRowsCostCalls: number = 0;
+
+export function settingsRowsCostText(): string {
+  return 'rowsBuild calls=' + settingsRowsCostCalls.toString() + ' cost=' + settingsRowsCostTotalMs.toString() + 'ms';
+}
+
+export function resetSettingsRowsCost(): void {
+  settingsRowsCostTotalMs = 0;
+  settingsRowsCostCalls = 0;
+}
+
 export function settingsRowsForPanel(panel: SettingsPanel, themeName: string, entries: SettingEntry[],
+  readerCacheSizeText: string = '...', downloadRedundancyText: string = '...'): SettingsRowItem[] {
+  const startedAt = Date.now();
+  const rows = settingsRowsForPanelInner(panel, themeName, entries, readerCacheSizeText, downloadRedundancyText);
+  settingsRowsCostCalls++;
+  settingsRowsCostTotalMs += Date.now() - startedAt;
+  return rows;
+}
+
+function settingsRowsForPanelInner(panel: SettingsPanel, themeName: string, entries: SettingEntry[],
   readerCacheSizeText: string = '...', downloadRedundancyText: string = '...'): SettingsRowItem[] {
   const layout = SETTINGS_LAYOUT[panel];
   if (layout === undefined) {
@@ -2078,15 +2379,46 @@ export function isValidProxyHostText(value: string): boolean {
   return /^[A-Za-z0-9.\-_:]+$/.test(trimmed);
 }
 
+// 诊断结果按行排版：一行一个站点（名称 / 状态码 / 耗时三列对齐），
+// 失败原因缩进到下一行。原来用 " | " 把六条挤成一段，弹窗里根本读不清。
+function diagnosticFailureText(item: NetworkDiagnosticResult): string {
+  const message = item.message;
+  if (message.indexOf('Site verification required') >= 0) {
+    return '需要浏览器验证（Cloudflare 拦截）';
+  }
+  if (message.indexOf('redirections reaches the maximum') >= 0) {
+    return '重定向次数过多，疑似被挡到验证页';
+  }
+  if (message.indexOf('Failed to connect') >= 0) {
+    return '连接失败（端口不通或被拒绝）';
+  }
+  if (message.toLowerCase().indexOf('tls') >= 0) {
+    return 'TLS 握手失败（疑似 SNI 被阻断，该域名不能直连）';
+  }
+  if (message.indexOf('Access denied') >= 0) {
+    return '访问被拒（登录状态或权限不足）';
+  }
+  const lower = message.toLowerCase();
+  if (lower.indexOf('timeout') >= 0 || lower.indexOf('timed out') >= 0) {
+    return '请求超时';
+  }
+  return message;
+}
+
 export function formatNetworkDiagnostics(results: NetworkDiagnosticResult[]): string {
-  const parts: string[] = [];
+  const lines: string[] = [];
   for (let i = 0; i < results.length; i++) {
     const item = results[i];
     const status = item.statusCode > 0 ? item.statusCode.toString() : 'ERR';
-    parts.push(item.label + ' ' + status + ' ' + item.elapsedMs.toString() + 'ms' +
-      (item.ok ? '' : ' ' + item.message));
+    const name = item.label.padEnd(8, ' ');
+    const code = status.padEnd(5, ' ');
+    const elapsed = (item.elapsedMs.toString() + ' ms').padStart(8, ' ');
+    lines.push(name + code + elapsed + (item.ok ? '  OK' : ''));
+    if (!item.ok) {
+      lines.push('        ' + diagnosticFailureText(item));
+    }
   }
-  return 'Network diagnostics: ' + parts.join(' | ');
+  return lines.join('\n');
 }
 
 export function listModeForRoute(route: GalleryRoute): ListMode {
@@ -2216,14 +2548,15 @@ export async function cacheReaderImageForPage(page: GalleryPage, onReady: (page:
 
   try {
     const cacheKey = readerPageImageCacheKey(page, false);
-    let path = readerImageCache.getCachedPath(context, page.imageUrl, cacheKey);
+    const legacyKeys = readerPageLegacyCacheKeys(page);
+    let path = readerImageCache.getCachedPath(context, page.imageUrl, cacheKey, legacyKeys);
     if (path.length > 0 && await readerPageSourceGuard.isPreview(context, path, preview, previews, page.pageUrl)) {
       readerImageCache.removeCached(context, page.imageUrl, cacheKey);
       path = '';
     }
     if (path.length === 0) {
       path = await readerImageCache.ensureCached(context, page.imageUrl, page.pageUrl, priority, undefined,
-        cacheKey, options);
+        cacheKey, options, legacyKeys);
     }
     if (path.length === 0 || await readerPageSourceGuard.isPreview(context, path, preview, previews, page.pageUrl)) {
       throw new Error('Full page image unavailable');
@@ -2239,11 +2572,43 @@ export async function cacheReaderImageForPage(page: GalleryPage, onReady: (page:
   }
 }
 
+// F-261：key 只由「实际要取的图片 URL」决定，不再拼 '#image' / '#origin'。
+// 旧实现把阅读模式写进 key，而阅读器的 preferOriginal 与下载设置 download_origin_image
+// 是两个独立开关，一开一关同一张图就有两个 key、存两份，下载器查不到阅读器那份。
 export function readerPageImageCacheKey(page: GalleryPage, original: boolean = false): string {
-  if (page.pageUrl.length <= 0) {
-    return '';
+  const url = original && page.originImageUrl.length > 0 ? page.originImageUrl : page.imageUrl;
+  if (url.length > 0) {
+    return normalizeImageCacheUrl(url);
   }
-  return page.pageUrl + (original ? '#origin' : '#image');
+  return page.pageUrl.length > 0 ? normalizeImageCacheUrl(page.pageUrl) : '';
+}
+
+// 旧 key 方案留下的别名，供缓存层在查不到新 key 时兜底复用（命中后会搬到新 key 路径）。
+export function readerPageLegacyCacheKeys(page: GalleryPage): string[] {
+  const keys: string[] = [];
+  if (page.pageUrl.length > 0) {
+    keys.push(page.pageUrl + '#image', page.pageUrl + '#origin', page.pageUrl);
+  }
+  if (page.imageUrl.length > 0) {
+    keys.push(page.imageUrl);
+  }
+  if (page.originImageUrl.length > 0) {
+    keys.push(page.originImageUrl);
+  }
+  return keys;
+}
+
+// F-262：列表「已下载」勾必须建立在页数齐上。旧实现只看「记录在库 + 本地目录非空」，
+// 86/87 也照样打勾，用户看到的就是「明明没下完却报下载成功」。
+export function downloadPagesComplete(item: DownloadInfo): boolean {
+  const total = item.total > 0 ? item.total : item.pages;
+  if (total <= 0) {
+    return true;
+  }
+  if ((item.missingPages ?? 0) > 0) {
+    return false;
+  }
+  return item.finished >= total;
 }
 
 function enqueueThumbnailReady(path: string, onReady: (path: string) => void): void {
@@ -2548,6 +2913,17 @@ export function showGalleryRating(): boolean {
 
 export function showGalleryLanguage(): boolean {
   return appSettingsStore.getValue('show_gallery_language', 'On') === 'On';
+}
+
+// F-150b：本地详情页预览列数设置——0 表示 Auto（按容器宽度自适应）。
+export function detailPreviewColumnSetting(): number {
+  // F-150b：默认 2 列，与云端详情预览一致；用户可在下载设置里改 2-6。
+  const value = appSettingsStore.getValue('detail_preview_columns', '2');
+  const parsed = parseInt(value, 10);
+  if (Number.isNaN(parsed) || parsed < 1) {
+    return 2;
+  }
+  return parsed;
 }
 
 export function galleryListMode(): string {

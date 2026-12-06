@@ -1,5 +1,6 @@
 import { curves, display } from '@kit.ArkUI';
 import { GalleryRoute } from '../model/GalleryModels';
+import { DOCK_REVISION_KEY, dockItemKeys, dockMoreKeys, dockPageByKey, DOCK_MODE_FIXED } from '../services/DockLayoutStore';
 import {
   LANGUAGE_REVISION_KEY,
   THEME_REVISION_KEY,
@@ -123,6 +124,10 @@ export struct FloatingDock {
   @Prop activeRoute: GalleryRoute = GalleryRoute.Home;
   @StorageProp(LANGUAGE_REVISION_KEY) languageRevision: number = 0;
   @StorageProp(THEME_REVISION_KEY) themeRevision: number = 0;
+  // F-198：底坞布局可配置（Fixed / Custom）。revision 变化即重算。
+  @StorageProp(DOCK_REVISION_KEY) dockRevision: number = 0;
+  // 页面层下发的当前底栏顺序，改完设置切回页面时用它立即刷新。
+  @Prop entryKeys: string[] = [];
   @State private pressedRoute: string = '';
   @State private pressedScale: number = 1;
   @State private dragRoute: string = '';
@@ -155,6 +160,31 @@ export struct FloatingDock {
     return this.activeRoute === entry.route;
   }
 
+  private dockEntries(): DockEntry[] {
+    // 优先用页面层下发的顺序：设置页改完底栏后，靠这个参数立即刷新。
+    const keys: string[] = this.entryKeys.length > 0 ? this.entryKeys : dockItemKeys();
+    const out: DockEntry[] = [];
+    for (let i = 0; i < keys.length; i++) {
+      const page = dockPageByKey(keys[i]);
+      if (page !== undefined) {
+        out.push({ route: page.routeName as GalleryRoute, label: page.label, icon: page.icon as DockIconKind });
+      }
+    }
+    return out.length > 0 ? out : DOCK_ENTRIES;
+  }
+
+  private moreEntries(): DockEntry[] {
+    const keys: string[] = dockMoreKeys();
+    const out: DockEntry[] = [];
+    for (let i = 0; i < keys.length; i++) {
+      const page = dockPageByKey(keys[i]);
+      if (page !== undefined) {
+        out.push({ route: page.routeName as GalleryRoute, label: page.label, icon: page.icon as DockIconKind });
+      }
+    }
+    return out;
+  }
+
   private routeKey(route: GalleryRoute): string {
     return route.toString();
   }
@@ -168,7 +198,7 @@ export struct FloatingDock {
   // 胶囊左右各有 6vp 内边距，四个标签实际分的是 dockWidth - 12。
   private dockSlotWidth(): number {
     const usable = this.dockWidth - DOCK_PADDING * 2 - DOCK_ARROW_WIDTH;
-    return DOCK_ENTRIES.length > 0 && usable > 0 ? usable / DOCK_ENTRIES.length : 0;
+    return this.dockEntries().length > 0 && usable > 0 ? usable / this.dockEntries().length : 0;
   }
 
   // 拖拽时跟手的柔光位置（扣掉胶囊内边距，夹在内容区内）。
@@ -177,7 +207,7 @@ export struct FloatingDock {
     if (slot <= 0 || this.dragX < 0) {
       return 0;
     }
-    const usable = slot * DOCK_ENTRIES.length;
+    const usable = slot * this.dockEntries().length;
     return Math.max(0, Math.min(usable - slot, this.dragX - DOCK_PADDING - slot / 2));
   }
 
@@ -240,8 +270,8 @@ export struct FloatingDock {
   }
 
   private indexOfEntry(entry: DockEntry): number {
-    for (let i = 0; i < DOCK_ENTRIES.length; i++) {
-      if (DOCK_ENTRIES[i].route === entry.route) {
+    for (let i = 0; i < this.dockEntries().length; i++) {
+      if (this.dockEntries()[i].route === entry.route) {
         return i;
       }
     }
@@ -310,8 +340,8 @@ export struct FloatingDock {
   }
 
   private activeIndex(): number {
-    for (let i = 0; i < DOCK_ENTRIES.length; i++) {
-      if (DOCK_ENTRIES[i].route === this.activeRoute) {
+    for (let i = 0; i < this.dockEntries().length; i++) {
+      if (this.dockEntries()[i].route === this.activeRoute) {
         return i;
       }
     }
@@ -323,17 +353,17 @@ export struct FloatingDock {
     if (this.dockWidth <= 0) {
       return -1;
     }
-    const itemWidth = (this.dockWidth - DOCK_PADDING * 2 - DOCK_ARROW_WIDTH) / DOCK_ENTRIES.length;
+    const itemWidth = (this.dockWidth - DOCK_PADDING * 2 - DOCK_ARROW_WIDTH) / this.dockEntries().length;
     if (itemWidth <= 0) {
       return -1;
     }
     const index = Math.floor(x / itemWidth);
-    return Math.max(0, Math.min(DOCK_ENTRIES.length - 1, index));
+    return Math.max(0, Math.min(this.dockEntries().length - 1, index));
   }
 
   private finishDrag(x: number): void {
     const index = this.indexAt(x);
-    const target = index >= 0 ? DOCK_ENTRIES[index] : undefined;
+    const target = index >= 0 ? this.dockEntries()[index] : undefined;
     this.dragMoved = false;
     this.dragRoute = '';
     this.pressedRoute = '';
@@ -477,7 +507,7 @@ export struct FloatingDock {
         .hitTestBehavior(HitTestMode.None)
 
       Row({ space: 0 }) {
-        ForEach(DOCK_ENTRIES, (entry: DockEntry) => {
+        ForEach(this.dockEntries(), (entry: DockEntry) => {
           this.dockItem(entry)
         }, (entry: DockEntry) => entry.route)
       }
@@ -579,7 +609,7 @@ export struct FloatingDock {
           this.dragX = x;
           const index = this.indexAt(x);
           if (index >= 0) {
-            this.dragRoute = this.routeKey(DOCK_ENTRIES[index].route);
+            this.dragRoute = this.routeKey(this.dockEntries()[index].route);
           }
         }
       } else if (event.type === TouchType.Up) {
@@ -613,7 +643,10 @@ export struct FloatingDock {
 @Component
 export struct DockMoreMenu {
   @Prop activeRoute: GalleryRoute = GalleryRoute.Home;
+  @StorageProp(DOCK_REVISION_KEY) dockRevision: number = 0;
   onSelect: (route: GalleryRoute) => void = (_route: GalleryRoute) => {};
+  // 点菜单里的当前页：与底栏一致，先退子层再刷新回顶，不能什么都不做。
+  onReselect: (route: GalleryRoute) => void = (_route: GalleryRoute) => {};
   // 光效按整块面板算：一个光斑跟着手指在四项之间自由移动，
   // 拆成每项一个的话，手指一跨项光斑就断在边界上。
   @State private glowX: number = -1000;
@@ -626,10 +659,22 @@ export struct DockMoreMenu {
     return 76;
   }
 
+  private moreEntries(): DockEntry[] {
+    const keys: string[] = dockMoreKeys();
+    const out: DockEntry[] = [];
+    for (let i = 0; i < keys.length; i++) {
+      const page = dockPageByKey(keys[i]);
+      if (page !== undefined) {
+        out.push({ route: page.routeName as GalleryRoute, label: page.label, icon: page.icon as DockIconKind });
+      }
+    }
+    return out.length > 0 ? out : DOCK_MORE_ENTRIES;
+  }
+
   build() {
     Stack({ alignContent: Alignment.TopStart }) {
       Column({ space: 2 }) {
-        ForEach(DOCK_MORE_ENTRIES, (entry: DockEntry) => {
+        ForEach(this.moreEntries(), (entry: DockEntry) => {
           Row({ space: 10 }) {
             SymbolGlyph(dockSymbol(entry.icon, entry.route === this.activeRoute))
               .fontSize(17)
@@ -646,6 +691,10 @@ export struct DockMoreMenu {
           .padding({ left: 12, right: 12 })
           .borderRadius(uiRadius(10))
           .onClick(() => {
+            if (entry.route === this.activeRoute) {
+              this.onReselect(entry.route);
+              return;
+            }
             this.onSelect(entry.route);
           })
         }, (entry: DockEntry) => entry.route)

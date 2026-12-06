@@ -17,6 +17,7 @@ import {
   releaseEhRequestAdmission
 } from './NetworkConfig';
 import { appSettingsStore } from './AppSettingsStore';
+import { isDohGloballyUnavailable } from './DohHostResolver';
 import { hathQualityStore } from './HathQualityStore';
 import { cancelHttpRequest, retireHttpRequest, acquireHttpRequest, markHttpRequestVolatile } from './HttpRequestLifecycle';
 import { fetchImageFileOverDirectTls } from './DirectTlsImageFetcher';
@@ -160,7 +161,7 @@ export class ReaderImageCache {
   async ensureCached(context: common.UIAbilityContext, imageUrl: string, referer: string,
     priority: number = IMAGE_DOWNLOAD_PRIORITY_BACKGROUND, onProgress?: ImageDownloadProgressCallback,
     cacheKey: string = '',
-    options?: ImageDownloadOptions): Promise<string> {
+    options?: ImageDownloadOptions, legacyKeys: string[] = []): Promise<string> {
     if (imageUrl.length === 0) {
       return '';
     }
@@ -173,6 +174,12 @@ export class ReaderImageCache {
     if (cached.length > 0) {
       return cached;
     }
+    // F-261：旧 key 别名（pageUrl + '#image' / '#origin'）里有这张图就直接复用，
+    // 不再为同一张图重复联网——下载器「点补下」因此能在 0 流量下把页补齐。
+    const alias = this.findAliasPath(context, imageUrl, path, legacyKeys);
+    if (alias.length > 0) {
+      return alias;
+    }
 
     const pendingKey = imageDownloadPendingKey(imageUrl, cacheKey);
     const pending = getPending(pendingKey);
@@ -180,7 +187,7 @@ export class ReaderImageCache {
       if (pending.demand !== undefined && pending.demand.cancelled) {
         // A quick reverse turn must not inherit the cancelled previous transfer.
         await pending.promise.catch(() => '');
-        return this.ensureCached(context, imageUrl, referer, priority, onProgress, cacheKey, options);
+        return this.ensureCached(context, imageUrl, referer, priority, onProgress, cacheKey, options, legacyKeys);
       }
       if (pending.demand !== undefined && (options === undefined || options.readerPageUrl === undefined)) {
         pending.demand.pinned = true;
@@ -223,7 +230,10 @@ export class ReaderImageCache {
     }
   }
 
-  getCachedPath(context: common.UIAbilityContext, imageUrl: string, cacheKey: string = ''): string {
+  // F-261：legacyKeys 是同一页在旧 key 方案下的别名（pageUrl + '#image' / '#origin' / pageUrl）。
+  // 主 key 未命中时逐个探测，命中即用并把文件搬到主 key 路径，避免同一张图长期存两份。
+  getCachedPath(context: common.UIAbilityContext, imageUrl: string, cacheKey: string = '',
+    legacyKeys: string[] = []): string {
     if (imageUrl.length === 0) {
       return '';
     }
@@ -238,7 +248,33 @@ export class ReaderImageCache {
         return candidates[i];
       }
     }
+    const alias = this.findAliasPath(context, imageUrl, path, legacyKeys);
+    if (alias.length > 0) {
+      return alias;
+    }
     return this.migrateExistingCache(context, imageUrl, path, cacheKey);
+  }
+
+  // 别名命中后尽量把旧文件搬到主 key 路径；搬不动就直接用旧路径，不影响本次取图。
+  private findAliasPath(context: common.UIAbilityContext, imageUrl: string, path: string,
+    legacyKeys: string[]): string {
+    for (let i = 0; i < legacyKeys.length; i++) {
+      const key = legacyKeys[i];
+      if (key.length === 0) {
+        continue;
+      }
+      const paths = this.pathCandidates(context, imageUrl, key);
+      for (let j = 0; j < paths.length; j++) {
+        if (paths[j] === path || !isUsableCachedImage(paths[j])) {
+          continue;
+        }
+        if (migrateLegacyImageCacheFile(paths[j], path)) {
+          return path;
+        }
+        return paths[j];
+      }
+    }
+    return '';
   }
 
   cachedSize(context: common.UIAbilityContext, imageUrl: string, cacheKey: string = ''): number {
@@ -387,9 +423,34 @@ export class ReaderImageCache {
     const retryLimit = normalizedRetryLimit(options);
     for (let attempt = 0; attempt < retryLimit; attempt++) {
       throwIfReaderImageCancelled(demand);
-      // 第 2 次尝试起换「内置 hosts IP 直连」：第 1 次（DoH→系统 DNS）全灭说明
-      // DNS 层面已不可救，唯一不依赖 DNS 的路径就是内置 IP。其他功能零影响。
-      const hostsFallback = attempt >= 1 && builtInHostPlanForUrl(imageUrl) !== null;
+      // F-211：2026-11-28 22:28 真机实测（真机A，华为路由）——每条新封面的日志都是
+      // 「hosts fallback FAILED 两次（各 10s 超时）→ direct-tls SUCCESS（1s 内）」。
+      // 说明这条线路上 RCP 的 IP 直连（TLS SNI=IP）整段被阻断，裸拉（TLSSocket +
+      // Host 头，不发域名 SNI）反而通。缩略图先走裸拉：通路时单张 1s 出图，
+      // 不通时最多多花 8s，仍比白等两轮 20s 划算。
+      if (attempt === 0 && isThumbnailCdnUrl(imageUrl)) {
+        try {
+          const directFirst = await fetchImageFileOverDirectTls(imageUrl, path + '.dtls', referer, 4000, 8000, 2);
+          if (directFirst.length > 0) {
+            const renamedFirst = await this.finalizeDirectTlsFile(context, directFirst, path);
+            if (renamedFirst.length > 0) {
+              console.info('[ImgPlan] direct-tls FIRST url=' + trimLogUrl(imageUrl));
+              return renamedFirst;
+            }
+          }
+        } catch (_directFirstError) {
+        }
+        throwIfReaderImageCancelled(demand);
+        removeFileQuietly(path + '.dtls');
+      }
+      // 有内置 IP 的 host（ehgt.org 等）第一轮就直连 IP，不再先试域名。
+      // 2026-11-28 实测：这条线路上 1.1.1.1 / 8.8.8.8 / 9.9.9.9 的 DoH 全部不可达，
+      // 系统 DNS 又被污染，先走域名等于每张封面白等一轮解析（日志里的
+      // 「DoH image lookup failed, retrying with system DNS」就是这一轮）。
+      // ehgt.org 的三个内置 IP 实测均 200/0.4-0.7s，直接连即可。
+      // 保留最后一轮回域名路径：内置 IP 全部失效（换线路）时仍能自救。
+      const hostsFallback = builtInHostPlanForUrl(imageUrl) !== null &&
+        (retryLimit <= 1 || attempt < retryLimit - 1);
       try {
         return await this.downloadOnce(context, imageUrl, referer, path, attempt, priority, onProgress,
           useDnsOverHttps && !hostsFallback, demand, hostsFallback);
@@ -427,7 +488,8 @@ export class ReaderImageCache {
         }
         // 最终兜底：http 栈全灭（SNI 阻断 + 证书校验死结）时用 TLSSocket 裸拉。
         // 仅图片展示场景，skipRemoteValidation 的风险已注释在 DirectTlsImageFetcher。
-        if (attempt === 0) {
+        // F-211：缩略图已在循环开头前置试过裸拉，这里不再重复，避免二次白等。
+        if (attempt === 0 && !isThumbnailCdnUrl(imageUrl)) {
           try {
             const directPath = await fetchImageFileOverDirectTls(imageUrl, path + '.dtls',
               referer);
@@ -466,7 +528,7 @@ export class ReaderImageCache {
     let startedAt = Date.now();
     let outcomeRecorded = false;
     try {
-      plan = hostsFallback ? builtInHostPlanForUrl(imageUrl) : createEhRequestPlan(imageUrl);
+      plan = hostsFallback ? builtInHostPlanForUrl(imageUrl, attempt) : createEhRequestPlan(imageUrl);
       if (plan === null) {
         throw new Error('Image hosts fallback unavailable');
       }
@@ -483,9 +545,9 @@ export class ReaderImageCache {
         expectDataType: http.HttpDataType.ARRAY_BUFFER,
         maxLimit: IMAGE_RESPONSE_MAX_BYTES,
         priority: demand === undefined ? Math.max(1, priority) : Math.max(1, demand.priority),
-        connectTimeout: frontingImageTimeout(plan, imageConnectTimeoutMs(plan, imageUrl, timeout),
+        connectTimeout: frontingImageTimeout(plan, imageConnectTimeoutMs(plan, imageUrl, timeout, attempt),
           imageUrl + '|connect|' + attempt.toString(), 350),
-        readTimeout: frontingImageTimeout(plan, imageRequestDeadlineMs(plan, attempt),
+        readTimeout: frontingImageTimeout(plan, imageRequestDeadlineMs(plan, attempt, imageUrl),
           imageUrl + '|read|' + attempt.toString(), 1400)
       };
       applyEhNetworkOptions(options, plan, useDnsOverHttps);
@@ -640,11 +702,22 @@ export class ReaderImageCache {
   }
 }
 
+// 一次性的 Accept 覆盖：封面搜索必须拿到服务端索引的那份原始字节（jpg），
+// 默认 Accept 里带 image/webp 会让 CDN 回 webp，SHA-1 与库里不一致，导致搜不到。
+let pendingImageAccept: string = '';
+
+export function setNextImageAccept(accept: string): void {
+  pendingImageAccept = accept;
+}
+
 function buildImageRequestHeader(plan: EhRequestPlan, referer: string, cookieHeader: string): ImageRequestHeader {
+  const accept = pendingImageAccept.length > 0 ? pendingImageAccept :
+    'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8';
+  pendingImageAccept = '';
   const header: ImageRequestHeader = {
     'Host': plan.host,
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0 Safari/537.36 EhViewerHarmony/0.1',
-    'Accept': 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8',
+    'Accept': accept,
     'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
     'Referer': referer
   };
@@ -671,20 +744,39 @@ function imageRequestTimeoutMs(): number {
   return 30000;
 }
 
-function imageRequestDeadlineMs(plan: EhRequestPlan, attempt: number): number {
+function imageRequestDeadlineMs(plan: EhRequestPlan, attempt: number, imageUrl: string): number {
   const timeout = imageRequestTimeoutMs();
+  // F-210：缩略图单张 21KB，正常 0.4~0.7s 下完。18s 在丢包线路上反而有害：
+  // 撞一次丢包就白占一个下载槽位 18s，几张贴图排队后整屏 40s 才出图。
+  // 改为 10s + 多轮轮换 IP，单个槽位最长占用减半，队列周转快一倍。
+  if (isThumbnailCdnUrl(imageUrl)) {
+    return Math.min(timeout, 10000);
+  }
   if (!plan.fronted || attempt >= 2) {
     return timeout;
   }
   return Math.min(timeout, 15000);
 }
 
-function imageConnectTimeoutMs(plan: EhRequestPlan, imageUrl: string, timeoutMs: number): number {
+function isThumbnailCdnUrl(url: string): boolean {
+  return url.toLowerCase().indexOf('ehgt.org') >= 0;
+}
+
+function imageConnectTimeoutMs(plan: EhRequestPlan, imageUrl: string, timeoutMs: number,
+  attempt: number = 0): number {
+  // F-210：缩略图 10s（原 18s）。首轮已是内置 IP 直连，RTT 271ms 下 10s 约等于
+  // 30 个往返，足够覆盖多次 RTO 重传；真撞上连续丢包就尽快换下一个 IP 重试，
+  // 比守着一个连接白等 18s 更快出图。
+  if (isThumbnailCdnUrl(imageUrl)) {
+    return Math.min(timeoutMs, 10000);
+  }
   if (plan.fronted) {
     return IMAGE_CONNECT_TIMEOUT_MS;
   }
   if (isHathImageUrl(imageUrl)) {
-    return Math.min(timeoutMs, 8000);
+    // H@H 节点跑在高位端口，不通时是「连不上」而不是「慢」，
+    // 守 8 秒没有意义；5 秒足够判断，失败后由上层换节点/走 ehgt 直链。
+    return Math.min(timeoutMs, 5000);
   }
   return Math.min(timeoutMs, 30000);
 }
@@ -855,6 +947,10 @@ function isTransientImageError(message: string): boolean {
 
 function shouldRetryImageWithoutDnsOverHttps(message: string, imageUrl: string): boolean {
   if (currentDnsOverHttpsUrl().length === 0) {
+    return false;
+  }
+  // 已判定本网络 DoH 全不可用：第一次尝试根本没带 dnsOverHttps，没有可关的东西。
+  if (isDohGloballyUnavailable()) {
     return false;
   }
   if (message === 'Image DNS lookup failed') {
@@ -1498,6 +1594,105 @@ function stableImageKey(value: string): string {
     hash = Math.imul(hash, 16777619);
   }
   return (hash >>> 0).toString(16);
+}
+
+// F-261：缓存 key 以「归一化后的实际图片 URL」为准。
+// 旧实现用 pageUrl + '#image' / '#origin' 区分模式，而阅读器 preferOriginal 与下载设置
+// download_origin_image 是两个独立开关：一开一关，同一张图就算出两个 key，各存一份
+// （实测 9776e517.webp 与 39431590.webp 均 399930 字节）。下载器按自己的 key 查不到
+// 阅读器写的那份，于是重新联网重试——「读过即免费补齐」因此长期失效。
+// 同一张图的唯一性在路径（含 hash），query 里只有 keystamp 这类每次请求都变的值，删掉即可。
+const VOLATILE_IMAGE_QUERY_KEYS: string[] = ['keystamp', 'nl', 'p', '_', 'tos'];
+
+function isVolatileParamName(name: string): boolean {
+  const lower = name.toLowerCase();
+  for (let i = 0; i < VOLATILE_IMAGE_QUERY_KEYS.length; i++) {
+    if (lower === VOLATILE_IMAGE_QUERY_KEYS[i]) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// F-263：E-Hentai / H@H 的 keystamp 不在 query 里，而是 path 的一段：
+//   https://<host>/h/<hash>-<size>-<w>-<h>-<flag>/keystamp=<ts>-<token>;fileindex=<n>;xres=<n>/04.webp
+// 该段带时间戳与随机 token，每次请求都不同。只删 query 里的 volatile 参数等于没删：
+// 同一页每次都算出新 key → 缓存永远 miss、同一张图重复落盘（实测同 md5 存 7 份，全库多占 30.4MB）。
+// 段内只要出现 volatile 参数名，整段丢弃；hash 段已唯一标识资源，不会串图。
+function isVolatilePathSegment(segment: string): boolean {
+  if (segment.length === 0) {
+    return false;
+  }
+  const parts = segment.split(';');
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    const equals = part.indexOf('=');
+    if (equals <= 0) {
+      continue;
+    }
+    if (isVolatileParamName(part.substring(0, equals))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function normalizeImageCacheUrl(url: string): string {
+  if (url.length === 0) {
+    return '';
+  }
+  const hashIndex = url.indexOf('#');
+  const withoutHash = hashIndex >= 0 ? url.substring(0, hashIndex) : url;
+  const queryIndex = withoutHash.indexOf('?');
+  const rawPath = queryIndex < 0 ? withoutHash : withoutHash.substring(0, queryIndex);
+  const rawQuery = queryIndex < 0 ? '' : withoutHash.substring(queryIndex + 1);
+
+  // 拆出 scheme://host 与 path，只对 path 逐段清洗，避免误伤主机名。
+  let origin = '';
+  let path = rawPath;
+  const schemeIndex = rawPath.indexOf('://');
+  if (schemeIndex >= 0) {
+    const slashIndex = rawPath.indexOf('/', schemeIndex + 3);
+    if (slashIndex >= 0) {
+      origin = rawPath.substring(0, slashIndex);
+      path = rawPath.substring(slashIndex);
+    } else {
+      origin = rawPath;
+      path = '';
+    }
+  }
+  const segments = path.split('/');
+  const keptSegments: string[] = [];
+  for (let i = 0; i < segments.length; i++) {
+    const segment = segments[i];
+    if (segment.length === 0 || !isVolatilePathSegment(segment)) {
+      keptSegments.push(segment);
+    }
+  }
+  let normalizedPath = keptSegments.join('/');
+  while (normalizedPath.indexOf('//') >= 0) {
+    normalizedPath = normalizedPath.split('//').join('/');
+  }
+
+  const parts = rawQuery.length > 0 ? rawQuery.split('&') : [];
+  const kept: string[] = [];
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (part.length === 0) {
+      continue;
+    }
+    const equals = part.indexOf('=');
+    const name = (equals >= 0 ? part.substring(0, equals) : part).toLowerCase();
+    if (!isVolatileParamName(name)) {
+      kept.push(part);
+    }
+  }
+  // F-263：H@H 的同一张图同时挂在多个节点上（下载器换节点重试时 imageHost 会在
+  // iqfnrfq…:4443 / lttmczy…:4443 之间来回切），host 不属于资源标识。
+  // key 里带 host，同一页换个节点就换 key，缓存永远 miss——只能保留 path。
+  // path 里的 <hash>-<size>-<w>-<h>-<flag> 是图片内容标识，跨节点一致，不会串图。
+  const base = normalizedPath.length > 0 ? normalizedPath : origin;
+  return kept.length > 0 ? base + '?' + kept.join('&') : base;
 }
 
 function normalizeImageCacheKey(imageUrl: string, cacheKey: string): string {

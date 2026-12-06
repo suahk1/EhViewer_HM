@@ -11,6 +11,13 @@ import {
   remoteStoragePortFromUrl
 } from './RemoteStorageSupport';
 import { syncTombstoneStore } from './SyncTombstoneStore';
+import {
+  assetPasswordPlaceholder,
+  isAssetPasswordPlaceholder,
+  loadRemoteStoragePassword,
+  removeRemoteStoragePassword,
+  saveRemoteStoragePassword
+} from './RemoteStorageAssetStore';
 
 const SYNC_SECTION_REMOTE_STORAGE: string = 'remoteStorage';
 
@@ -46,11 +53,15 @@ export function remoteStorageKindLabel(kind: string): string {
 
 export function normalizeRemoteStorageProfile(profile: RemoteStorageProfile): RemoteStorageProfile {
   const url = normalizeRemoteStorageUrl(profile.url);
+  const urlPort = remoteStoragePortFromUrl(url);
   let port = typeof profile.port === 'string' ? normalizeRemoteStoragePort(profile.port) : '';
-  // HTTPS 未显式填写端口时使用 5006 作为默认端口（本项目的服务端约定）。
-  if (port.length === 0 && remoteStoragePortFromUrl(url).length === 0 &&
-    url.toLowerCase().indexOf('https://') === 0) {
-    port = '5006';
+  // 端口优先级：地址里的显式端口 > 端口框 > 默认表（HTTP 5005 / HTTPS 5006）。
+  // 之前端口框的值会无条件覆盖地址里的端口，粘贴 https://host:5006 的地址
+  // 却按默认 5005 连不上的问题就出在这里。
+  if (urlPort.length > 0) {
+    port = urlPort;
+  } else if (port.length === 0) {
+    port = url.toLowerCase().indexOf('https://') === 0 ? '5006' : '5005';
   }
   return {
     id: profile.id.trim().length > 0 ? profile.id.trim() : createRemoteStorageProfileId(),
@@ -150,8 +161,31 @@ export class RemoteStorageProfileStore {
   private async loadNow(context: common.UIAbilityContext): Promise<void> {
     const prefs = await preferences.getPreferences(context, { name: PREFERENCES_NAME });
     const raw = await prefs.get(PROFILES_KEY, '[]');
-    this.items = parseRemoteStorageProfiles(typeof raw === 'string' ? raw : '[]');
+    const parsed = parseRemoteStorageProfiles(typeof raw === 'string' ? raw : '[]');
+    let migrated = false;
+    for (let i = 0; i < parsed.length; i++) {
+      const profile = parsed[i];
+      if (profile.password.length === 0) {
+        continue;
+      }
+      if (isAssetPasswordPlaceholder(profile.password)) {
+        // Preferences 里是占位符：从 asset 取回真身放进内存（不回写文件）。
+        const aliasId = profile.password.substring('asset:'.length).replace('remote_storage_pwd_', '');
+        profile.password = loadRemoteStoragePassword(aliasId);
+      } else {
+        // 旧格式明文：一次性迁入 asset，文件里改回占位符。
+        if (saveRemoteStoragePassword(profile.id, profile.password)) {
+          profile.password = assetPasswordPlaceholder(profile.id);
+          migrated = true;
+        }
+        // asset 写入失败时保留明文（降级为旧行为），下次加载再试。
+      }
+    }
+    this.items = parsed;
     this.loaded = true;
+    if (migrated) {
+      await this.persist(context, this.items);
+    }
   }
 
   getProfiles(): RemoteStorageProfile[] {
@@ -231,6 +265,7 @@ export class RemoteStorageProfileStore {
     if (!removed) {
       return false;
     }
+    removeRemoteStoragePassword(id);
     await this.persist(context, next);
     this.items = next;
     syncTombstoneStore.recordDeletion(context, SYNC_SECTION_REMOTE_STORAGE, id);
@@ -239,10 +274,38 @@ export class RemoteStorageProfileStore {
   }
 
   private async persist(context: common.UIAbilityContext, profiles: RemoteStorageProfile[]): Promise<void> {
+    // 落盘前把明文密码移进 asset store，序列化到 Preferences 的只有占位符。
+    // asset 写入失败的 profile 保留明文（降级为旧行为），不阻断保存。
+    const serialized: RemoteStorageProfile[] = [];
+    for (let i = 0; i < profiles.length; i++) {
+      const profile = profiles[i];
+      if (profile.password.length > 0 && !isAssetPasswordPlaceholder(profile.password)) {
+        if (saveRemoteStoragePassword(profile.id, profile.password)) {
+          const placeholderProfile: RemoteStorageProfile = {
+            id: profile.id,
+            name: profile.name,
+            kind: profile.kind,
+            url: profile.url,
+            port: profile.port,
+            username: profile.username,
+            password: assetPasswordPlaceholder(profile.id),
+            basePath: profile.basePath,
+            useForBackup: profile.useForBackup,
+            useForSync: profile.useForSync,
+            useForDownloads: profile.useForDownloads,
+            ignoreCertificate: profile.ignoreCertificate,
+            updatedAt: profile.updatedAt
+          };
+          serialized.push(placeholderProfile);
+          continue;
+        }
+      }
+      serialized.push(profile);
+    }
     const prefs = await preferences.getPreferences(context, { name: PREFERENCES_NAME });
     const previous = await prefs.get(PROFILES_KEY, '[]');
     try {
-      await prefs.put(PROFILES_KEY, JSON.stringify(profiles));
+      await prefs.put(PROFILES_KEY, JSON.stringify(serialized));
       await prefs.flush();
     } catch (error) {
       // put() updates the Preferences cache before flush(); undo it on failure.

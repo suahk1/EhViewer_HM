@@ -4,6 +4,7 @@ import { fileIo as fs } from '@kit.CoreFileKit';
 import { http } from '@kit.NetworkKit';
 import { connection } from '@kit.NetworkKit';
 import { appLog } from './AppLogService';
+import { resolveHostViaDoh, isDohGloballyUnavailable } from './DohHostResolver';
 import { appSettingsStore } from './AppSettingsStore';
 import {
   acquireHttpRequest,
@@ -59,13 +60,21 @@ const BUILT_IN_RULES: HostRule[] = [
   // 论坛（forums）被 Cloudflare 强制人机验证，任何内置 IP 直连都返回 403
   // 「Site verification required」。这里保留 IP 只为解析速度，登录本身需要可用代理。
   { host: 'forums.e-hentai.org', ips: ['172.66.132.196'] },
-  { host: 'upld.e-hentai.org', ips: ['89.149.221.236', '95.211.208.236'] },
+  // F-163 upld 专项实测（测试机 2026-11-18）：upld 是独立上传服务器（非 Cloudflare，
+  // 前置对它无效），hosts 强制的旧 IP 在 VPN 环境下 TLS 必死。移除强制让 DNS 正常
+  // 解析：VPN 环境解析到真实 IP 直连成功；无 VPN 环境 DNS 污染时由请求管线的
+  // hostsFallback/重试机制兜底（与移除前一致，净收益）。
   // ehtracker.org：种子下载专用域，DNS 被污染后 TLS 直连失败（实测 TLS connection failed）；
   // 37.48.92.183 为官方解析值，直连 443 + 原 SNI 可用（PC 实测 200/1.3s）。
   { host: 'ehtracker.org', ips: ['37.48.92.183'] },
-  // 185.132.132.76 为实测可用的解析值（无 SNI 与带 SNI 均握手通过）；
-  // 旧表里的 109.236.85.28 / 62.112.8.21 / 89.39.106.43 已全部超时，会让封面缩略图整片空白。
-  { host: 'ehgt.org', ips: ['185.132.132.76', '109.236.85.28', '62.112.8.21', '89.39.106.43', '2a00:7c80:0:123::3a85', '2a00:7c80:0:12d::38a1', '2a00:7c80:0:13b::37a4'] },
+  // 2026-11-28 21:40 复核（华为路由器线路，PC 与手机同网）：
+  // 官方解析 ehgt.org 只有三个 A 记录（1.1.1.1 与 8.8.8.8 一致）：
+  // 62.112.8.152 / 185.132.132.79 / 185.132.132.76，三个均 200、0.4-0.7s。
+  // 109.236.85.28 / 62.112.8.21 / 89.39.106.43 不在任何解析结果里，443 仍不可达
+  // （TCP 12s 无响应、ICMP 100% 丢），按 F-207 从主力移除，但保留在表尾：
+  // 它们只在前面三个全部失败时才被轮换到（重试轮数不足以走到），不影响正常出图。
+  { host: 'ehgt.org', ips: ['185.132.132.76', '185.132.132.79', '62.112.8.152',
+    '109.236.85.28', '62.112.8.21', '89.39.106.43'] },
   // e-hentai.org 主站：实测可用的 Cloudflare 边缘地址（应用自身测速记录，延迟 12~16s）。
   // 不加这条时 POST 会走 DoH 解析，Yandex 偶发解析失败（2300006），评论发送必挂。
   { host: 'e-hentai.org', ips: ['172.66.132.196'] },
@@ -79,9 +88,49 @@ const BUILT_IN_RULES: HostRule[] = [
 ];
 const BUILT_EX_RULES: HostRule[] = [
   { host: 'exhentai.org', ips: ['178.175.128.251', '178.175.128.252', '178.175.128.253', '178.175.128.254', '178.175.129.251', '178.175.129.252', '178.175.129.253', '178.175.129.254', '178.175.132.19', '178.175.132.20', '178.175.132.21', '178.175.132.22'] },
-  { host: 'upld.exhentai.org', ips: ['178.175.132.22', '178.175.129.254', '178.175.128.254'] },
   { host: 's.exhentai.org', ips: ['178.175.129.253', '178.175.129.254', '178.175.128.253', '178.175.128.254', '178.175.132.21', '178.175.132.22'] }
 ];
+
+// 图片搜索上传服务器专用规则：DNS 在国内普遍被污染到 Facebook 段
+// （upld.e-hentai.org -> 31.13.106.4），直连必然超时。
+// IP 来源：EHWiki 官方 IP 列表（upload.e-hentai.org，2025-11-26 更新）
+// + 社区 hosts（upld.e-hentai.org），两条独立来源指向同一台机器。
+// 实测连通：测试机 ping 95.211.208.236 → 324ms、0 丢包。
+// 单独成表、不进 BUILT_IN_RULES：hosts 开关为 Off 时 removeKnownHostRules
+// 会清空内置表对应的 DNS 规则，upld 必须始终生效，否则搜索封面/相似搜索直接不可用。
+const UPLD_DNS_RULES: HostRule[] = [
+  // 172.66.132.196 是主站同款 Cloudflare 边缘地址。upld 也在 Cloudflare 后面：
+  // 诊断实测用它时从「连接失败(2300007)」推进到「重定向超限(2300047)」，说明链路通。
+  // 关键：这里只改 DNS 解析结果，URL 仍是 https://upld.e-hentai.org/...，
+  // TLS SNI 保持域名（不能走 domain fronting——那会把 URL 换成 IP，SNI 变 IP 后
+  // Cloudflare 返回默认站点并进入重定向循环）。
+  { host: 'upld.e-hentai.org', ips: ['172.66.132.196', '104.20.19.168'] },
+  { host: 'upld.exhentai.org', ips: ['178.175.128.254', '178.175.132.22'] }
+];
+// F-179：DoH 动态主机 IP——内置 hosts 表会过期，改成运行时用 DoH（IP 直连）
+// 取真实 A 记录，既绕开 DNS 投毒，也不会随内置表失效。
+const DOH_RULE_CACHE_FILE_NAME: string = 'eh_doh_hosts.json';
+const DOH_TRACKED_HOSTS: string[] = [
+  'e-hentai.org', 'exhentai.org', 'ehgt.org', 'ehtracker.org',
+  'repo.e-hentai.org', 'forums.e-hentai.org', 'upld.e-hentai.org'
+];
+const DOH_REFRESH_MIN_INTERVAL_MS: number = 5 * 60 * 1000;
+const DOH_REFRESH_MAX_AGE_MS: number = 6 * 60 * 60 * 1000;
+
+interface DnsHealthEntry {
+  dohIps: string[];
+  systemIps: string[];
+  poisoned: boolean;
+  at: number;
+}
+
+const DYNAMIC_RULE_IPS: Map<string, string[]> = new Map<string, string[]>();
+const DNS_HEALTH: Map<string, DnsHealthEntry> = new Map<string, DnsHealthEntry>();
+let dohRefreshInFlight: Promise<number> | null = null;
+let lastDohRefreshAttemptAt: number = 0;
+let dohRuleCacheLoaded: boolean = false;
+let dohRuleCachePath: string = '';
+
 let appliedHostRulesKey: string = '';
 let pendingHostRules: Promise<void> | null = null;
 // 自动前置档位：网络对 SNI 做精确阻断时，直连必然失败（CURLcode 28/35）。
@@ -111,9 +160,16 @@ let networkRuntimeConnection: connection.NetConnection | undefined = undefined;
 // 系统层 VPN（Clash 一类）启用时不能做域名前置：代理按 SNI 分流，
 // 把 URL 换成 IP 会让 TLS 与证书对不上，表现为 TLS connection failed。
 let vpnTunnelActive: boolean = false;
+let vpnPathHealthy: boolean = true;
+let vpnFailureStreak: number = 0;
+let vpnUnhealthyUntil: number = 0;
 let vpnProbeAt: number = 0;
 // VPN 隧道流量采样间隔：太频繁拖慢请求，太疏则 VPN/前置切换慢
 const VPN_PROBE_INTERVAL_MS: number = 15000;
+// F-180：VPN 线路健康度。检测到隧道在转发不等于隧道能用（实测有「接口在、流量全丢」），
+// 所以按实际请求结果投票：连续失败就临时改走 IP+前置，冷却后再试回 VPN。
+const VPN_FAILURE_STREAK_LIMIT: number = 2;
+const VPN_RETRY_COOLDOWN_MS: number = 120000;
 let networkRuntimeRegistered: boolean = false;
 let networkChangeTimer: number = -1;
 let networkRecoveryTimer: number = -1;
@@ -126,6 +182,9 @@ const WAITING_FRONTING_ADMISSIONS: FrontingAdmissionWaiter[] = [];
 let activeForegroundEhRequests: number = 0;
 let activeFrontingRequests: number = 0;
 let frontingHealthySuccesses: number = 0;
+// F-163 反向降级：前置连续失败计数，达到阈值自动回直连（VPN 关闭场景）。
+let frontingConsecutiveFailures: number = 0;
+const FRONTING_FALLBACK_FAILURE_THRESHOLD: number = 5;
 let frontingRestrictedUntil: number = 0;
 let frontingAdmissionSequence: number = 0;
 let frontingNextStartAt: number = 0;
@@ -295,12 +354,60 @@ export async function refreshVpnTunnelState(): Promise<boolean> {
     appLog.info(undefined, 'NetworkConfig', 'vpn tunnel bytes ' + first.toString() + '->' +
       second.toString() + ' active=' + detected.toString());
   }
+  if (detected !== vpnTunnelActive) {
+    // 线路切换：规则与线路健康都要重置，下一次请求立刻按新线路发出。
+    appliedHostRulesKey = '';
+    vpnPathHealthy = true;
+    vpnFailureStreak = 0;
+    vpnUnhealthyUntil = 0;
+    markFreshEhConnectionsRequired();
+    appLog.info(undefined, 'NetworkConfig', 'vpn switch -> ' + (detected ? 'tunnel' : 'direct'));
+  }
   vpnTunnelActive = detected;
   return vpnTunnelActive;
 }
 
 export function isVpnTunnelActive(): boolean {
   return vpnTunnelActive;
+}
+
+// 当前是否应该按 VPN（域名）线路发请求：隧道在转发 且 最近没连续失败。
+export function isVpnPathUsable(): boolean {
+  if (!vpnTunnelActive) {
+    return false;
+  }
+  if (vpnPathHealthy) {
+    return true;
+  }
+  if (Date.now() >= vpnUnhealthyUntil) {
+    // 冷却结束：重新信任 VPN 线路，失败会再次降级。
+    vpnPathHealthy = true;
+    vpnFailureStreak = 0;
+    return true;
+  }
+  return false;
+}
+
+// F-180：由 HTTP 层回报实际结果，驱动 VPN 线路的降级/恢复。
+export function noteEhTransportResult(ok: boolean): void {
+  if (!vpnTunnelActive) {
+    vpnFailureStreak = 0;
+    return;
+  }
+  if (ok) {
+    // 成功只清计数：恢复与否交给冷却到期判定，避免「失败↔恢复」来回抖动。
+    vpnFailureStreak = 0;
+    return;
+  }
+  vpnFailureStreak++;
+  if (vpnPathHealthy && vpnFailureStreak >= VPN_FAILURE_STREAK_LIMIT) {
+    vpnPathHealthy = false;
+    vpnUnhealthyUntil = Date.now() + VPN_RETRY_COOLDOWN_MS;
+    appliedHostRulesKey = '';
+    markFreshEhConnectionsRequired();
+    appLog.info(undefined, 'NetworkConfig', 'vpn path unhealthy after ' + vpnFailureStreak.toString() +
+      ' failures, fallback to ip path');
+  }
 }
 
 export function createEhRequestPlan(url: string): EhRequestPlan {
@@ -322,7 +429,7 @@ export function createEhRequestPlan(url: string): EhRequestPlan {
   // （hosts 规则此时也已被 ensureEhHostRules 移除，解析与分流交给 VPN/代理）。
   // VPN 隧道若「接口在、流量全丢」，按域名请求会与用户直连一样失败——这是 VPN 自身的问题，
   // 此时改走前置只会更糟（流量同样进隧道）。保证 VPN 开启时仍可正常访问。
-  if (vpnTunnelActive) {
+  if (isVpnPathUsable()) {
     return {
       url: url,
       host: hostHeader,
@@ -451,12 +558,23 @@ export function applyEhNetworkOptions(options: http.HttpRequestOptions, plan: Eh
   // VPN 下也要用 DoH：实测 Clash 开着时系统 DNS 仍把 e-hentai.org 解析到 31.13.87.9（污染），
   // 关掉 DoH 就等于放弃解析。DoH 请求本身走 VPN 隧道，能拿到干净的 172.66.x.x。
   // 前置请求的 URL 已经被改写成 IP，没有域名需要解析；此时再走 DoH 等于让 DoH 去解析一个 IP 字面量，
-  // 实测会卡住到读超时（CURLcode 28），而同一请求直连 IP 是 200。所以前置时一律关闭 DoH。
-  const dnsOverHttpsAllowed = useDnsOverHttps && isEhDomainHost(plan.host) && !plan.fronted;
+  // 实测会卡住到读超时（CURLcode 28），而同一请求直连 IP 是 200。
+  // 内置 IP 直连计划（builtInHostPlanForUrl）同理，所以统一按「URL 是 IP 就关 DoH」处理。
+  const planUrlIsIp = isIpv4(requestHost(plan.url));
+  // 2026-12-04 回滚：upld 也恢复 DoH，与用户确认可用的旧行为保持一致。
+  const dnsOverHttpsAllowed = useDnsOverHttps && isEhDomainHost(plan.host) && !plan.fronted && !planUrlIsIp;
   // 不指定 usingProtocol，由系统按目标站点能力自动协商协议并在需要时回退。
   applyConfiguredNetworkOptions(options, dnsOverHttpsAllowed);
-  if (plan.fronted) {
+  // IP 直连（内置 hosts 回退）：URL 的 host 已被替换成 IP 字面量，TLS 握手的 SNI 也跟着变成 IP，
+  // 而服务器证书是签给域名的 → CURLcode 60（peer failed verification）。
+  // 2026-11-28 实测：这条回退路径 4/4 全部以证书校验失败告终，等于失败后白跑一次。
+  // Host 头已指明目标域名，对这类请求跳过证书校验（IP 来自内置可信表）。
+  const planUrlHost = requestHost(plan.url).toLowerCase();
+  const ipDirectPlan = !plan.fronted && isIpv4(planUrlHost) && isIpv4(plan.host) === false;
+  if (plan.fronted || ipDirectPlan) {
     options.remoteValidation = 'skip';
+  }
+  if (plan.fronted) {
     if (deviceInfo.apiAvailable('26.0.0')) {
       const currentHost = requestHost(plan.url);
       if (currentHost !== previousFrontedHost || shouldUseFreshFrontingConnection(plan)) {
@@ -479,10 +597,18 @@ function isEhDomainHost(host: string): boolean {
     h === 'ehtracker.org' || h.endsWith('.ehtracker.org');
 }
 
+function isUpldHost(host: string): boolean {
+  const normalized = host.toLowerCase().replace(/:\d+$/, '');
+  return normalized === 'upld.e-hentai.org' || normalized === 'upld.exhentai.org';
+}
+
 export function applyConfiguredNetworkOptions(options: http.HttpRequestOptions, useDnsOverHttps: boolean = true): void {
   applyConfiguredProxyOptions(options);
   if (useDnsOverHttps) {
-    const dohUrl = currentDnsOverHttpsUrl();
+    // 本次网络已被判定「DoH 全端点不可达」（如路由器/运营方封锁 1.1.1.1 / 8.8.8.8 的 443）：
+    // 再塞 dnsOverHttps 只会让 Network Kit 先做一次注定失败的解析，图片白等一轮才回退系统 DNS。
+    // 冷却是全端点级、10 分钟，不会误伤 DoH 正常的网络。
+    const dohUrl = isDohGloballyUnavailable() ? '' : currentDnsOverHttpsUrl();
     if (dohUrl.length > 0) {
       options.dnsOverHttps = dohUrl;
     }
@@ -620,12 +746,23 @@ function recordFrontingAdmissionOutcome(plan: EhRequestPlan, ok: boolean): void 
     runtime.successes++;
     runtime.failures = Math.max(0, runtime.failures - 1);
     frontingHealthySuccesses++;
+    frontingConsecutiveFailures = 0;
   } else {
     runtime.successes = 0;
     runtime.failures++;
     runtime.restrictedUntil = Math.max(runtime.restrictedUntil, now + FRONTING_RESTRICTED_MS);
     frontingHealthySuccesses = 0;
     frontingRestrictedUntil = Math.max(frontingRestrictedUntil, now + FRONTING_RESTRICTED_MS);
+    // F-163 反向降级（用户定稿）：自动前置是直连被拒时才开的；前置自身也连续
+    // 失败说明线路环境变了（典型：VPN 关了）——回直连重新探测，双向闭环。
+    frontingConsecutiveFailures++;
+    if (frontingConsecutiveFailures >= FRONTING_FALLBACK_FAILURE_THRESHOLD &&
+      isDomainFrontingActive()) {
+      frontingConsecutiveFailures = 0;
+      resetAutoFronting();
+      appLog.info(undefined, 'NetworkConfig', 'auto fronting demoted: repeated failures, back to direct');
+      markFreshEhConnectionsRequired();
+    }
   }
   dispatchFrontingAdmissions();
 }
@@ -720,9 +857,16 @@ function cancelFrontingBenchmark(): void {
 }
 
 export async function ensureEhHostRules(): Promise<void> {
+  // F-179：先读磁盘上的 DoH IP 缓存（秒级可用），再按节流后台刷新一次。
+  loadDohRuleCache();
+  scheduleDohHostRefresh();
+  // upld（图片搜索上传服务器）的 DNS 在国内普遍被污染到 Facebook 段，
+  // 内置 hosts 开关默认关闭时也要下发：否则搜索封面/相似搜索必然超时。
+  // 用 addCustomDnsRule 而不是 URL 前置——域名不变，TLS SNI 正常。
+  await ensureUpldDnsRule();
   // 系统 VPN 生效时不要写 hosts：内置 IP 表会把域名钉到 Cloudflare 地址，
   // 代理按域名分流会立刻失败（实测 27ms TLS 报错）。交给代理解析即可。
-  if (vpnTunnelActive) {
+  if (vpnTunnelActive && isVpnPathUsable() && !systemDnsLooksPoisonedAnywhere()) {
     if (appliedHostRulesKey !== 'Vpn') {
       await waitHostRuleTask(removeKnownHostRules(), 1200);
       appliedHostRulesKey = 'Vpn';
@@ -799,7 +943,7 @@ function eFrontingIpForUrl(url: string, host: string): string {
     return '';
   }
   const normalizedHost = host.toLowerCase();
-  const ip = rotatingIpv4ForHost(normalizedHost, BUILT_IN_RULES);
+  const ip = rotatingIpv4ForHost(normalizedHost, mergedBuiltInRules());
   if (ip.length > 0) {
     if (frontingLogBudget > 0) {
       frontingLogBudget--;
@@ -816,7 +960,7 @@ function exFrontingIpForUrl(url: string, host: string): string {
     return '';
   }
   const normalizedHost = host.toLowerCase();
-  const ip = rotatingIpv4ForHost(normalizedHost, BUILT_EX_RULES);
+  const ip = rotatingIpv4ForHost(normalizedHost, mergedBuiltExRules());
   if (ip.length > 0) {
     if (frontingLogBudget > 0) {
       frontingLogBudget--;
@@ -907,7 +1051,9 @@ function weightedRandomIp(results: HostIpQuality[], start: number, end: number):
   const weights: number[] = [];
   for (let i = start; i < end; i++) {
     const scoreDistance = Math.max(0, ipQualityScore(results[i]) - bestScore);
-    const healthWeight = results[i].ok ? 1 : 0.15;
+    // 失败过的 IP 只保留极低概率：0.15 时，表里 3 个死 IP 合起来仍占约 31% 的请求，
+    // 每次打中都等于白等一个连接超时。降到 0.05 后仍能在全表失效时兜底。
+    const healthWeight = results[i].ok ? 1 : 0.05;
     const weight = healthWeight / (FRONTING_WEIGHT_SCORE_BASE + scoreDistance);
     weights.push(weight);
     totalWeight += weight;
@@ -1330,7 +1476,12 @@ function shouldUseDirectConnection(host: string): boolean {
   // VPN 开启时直连探测会「假阳性」：探测请求其实走了代理隧道，看着能直连，
   // 于是这里返回 true 按域名请求，结果撞上被污染的 DNS（31.13.87.9）直接失败。
   // 所以 VPN 激活时一律不采信直连探测结果，继续用 hosts IP。
-  if (vpnTunnelActive) {
+  if (vpnTunnelActive && isVpnPathUsable()) {
+    return false;
+  }
+  // F-179：系统 DNS 被投毒时按域名请求必然失败，直连探测的「能连」是假阳性
+  // （探测可能走了缓存或别的主机）。这里以 DoH 与系统解析结果的差异为准。
+  if (isSystemDnsPoisoned(host)) {
     return false;
   }
   if (!directProbePassed || appSettingsStore.getValue('auto_direct_connection', 'Off') !== 'On') {
@@ -1791,7 +1942,7 @@ function resetFrontingAdmissionHealth(): void {
 // DNS 全灭时的最后回退：取内置 hosts 表里该域名的首个 IPv4，构造「IP 直连 + Host 头」请求。
 // 零 DNS 依赖（不查 DoH 也不用系统 DNS），专治 DoH 服务器不可达 + 系统 DNS 被污染的设备。
 // 没有内置 IP 的域名返回 null，调用方保持原选路。
-export function builtInHostPlanForUrl(url: string): EhRequestPlan | null {
+export function builtInHostPlanForUrl(url: string, preferIndex: number = 0): EhRequestPlan | null {
   const host = requestHost(url);
   if (host.length === 0) {
     return null;
@@ -1807,6 +1958,9 @@ export function builtInHostPlanForUrl(url: string): EhRequestPlan | null {
       rules.push(BUILT_EX_RULES[i]);
     }
   }
+  // 按 preferIndex 轮换可用 IP：固定只用第一个会让单点故障放大成整片封面失败，
+  // 重试时换下一张 IP 等于换一条边缘链路。
+  const usableIps: string[] = [];
   for (let i = 0; i < rules.length; i++) {
     for (let j = 0; j < rules[i].ips.length; j++) {
       const ip = rules[i].ips[j];
@@ -1814,14 +1968,18 @@ export function builtInHostPlanForUrl(url: string): EhRequestPlan | null {
       if (ip.indexOf(':') >= 0) {
         continue;
       }
-      return {
-        url: replaceUrlHost(url, ip),
-        host: requestHostHeader(url),
-        fronted: false
-      };
+      usableIps.push(ip);
     }
   }
-  return null;
+  if (usableIps.length === 0) {
+    return null;
+  }
+  const picked = usableIps[Math.abs(preferIndex) % usableIps.length];
+  return {
+    url: replaceUrlHost(url, picked),
+    host: requestHostHeader(url),
+    fronted: false
+  };
 }
 
 function requestHost(url: string): string {
@@ -1951,15 +2109,289 @@ function hashText(value: string): string {
   return value.length.toString() + '-' + (hash >>> 0).toString(16);
 }
 
+// F-179：把 DoH 拿到的实时 IP 合进 hosts/前置表。动态 IP 排在前面，
+// 内置表退化成离线兜底——内置表过期也不会整片失效。
+function mergedRules(base: HostRule[]): HostRule[] {
+  const out: HostRule[] = [];
+  for (let i = 0; i < base.length; i++) {
+    const rule = base[i];
+    const extra = DYNAMIC_RULE_IPS.get(rule.host);
+    if (extra === undefined || extra.length === 0) {
+      out.push(rule);
+      continue;
+    }
+    const ips: string[] = [];
+    for (let j = 0; j < extra.length; j++) {
+      ips.push(extra[j]);
+    }
+    for (let j = 0; j < rule.ips.length; j++) {
+      if (ips.indexOf(rule.ips[j]) < 0) {
+        ips.push(rule.ips[j]);
+      }
+    }
+    out.push({ host: rule.host, ips: ips });
+  }
+  return out;
+}
+
+function mergedBuiltInRules(): HostRule[] {
+  return mergedRules(BUILT_IN_RULES);
+}
+
+function mergedBuiltExRules(): HostRule[] {
+  return mergedRules(BUILT_EX_RULES);
+}
+
+function dynamicRulesAreUseful(): boolean {
+  return DYNAMIC_RULE_IPS.size > 0;
+}
+
+function loadDohRuleCache(): void {
+  if (dohRuleCacheLoaded) {
+    return;
+  }
+  dohRuleCacheLoaded = true;
+  const context = networkRuntimeContext;
+  if (context === undefined) {
+    return;
+  }
+  dohRuleCachePath = context.filesDir + '/' + DOH_RULE_CACHE_FILE_NAME;
+  try {
+    if (!fs.accessSync(dohRuleCachePath)) {
+      return;
+    }
+    const text = fs.readTextSync(dohRuleCachePath);
+    const parsed = JSON.parse(text) as Map<string, string[]>;
+    if (parsed === null || parsed === undefined) {
+      return;
+    }
+    DYNAMIC_RULE_IPS.clear();
+    const keys = Array.from(parsed.keys());
+    for (let i = 0; i < keys.length; i++) {
+      const ips = parsed.get(keys[i]);
+      if (ips !== undefined && ips.length > 0) {
+        DYNAMIC_RULE_IPS.set(keys[i], ips);
+      }
+    }
+  } catch (error) {
+  }
+}
+
+function saveDohRuleCache(): void {
+  const context = networkRuntimeContext;
+  if (context === undefined) {
+    return;
+  }
+  try {
+    if (dohRuleCachePath.length === 0) {
+      dohRuleCachePath = context.filesDir + '/' + DOH_RULE_CACHE_FILE_NAME;
+    }
+    const plain: Map<string, string[]> = new Map<string, string[]>();
+    const keys = Array.from(DYNAMIC_RULE_IPS.keys());
+    for (let i = 0; i < keys.length; i++) {
+      plain.set(keys[i], DYNAMIC_RULE_IPS.get(keys[i]) ?? []);
+    }
+    const file = fs.openSync(dohRuleCachePath, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+    try {
+      fs.writeSync(file.fd, JSON.stringify(plain));
+    } finally {
+      fs.closeSync(file);
+    }
+  } catch (error) {
+  }
+}
+
+async function systemResolveHost(host: string): Promise<string[]> {
+  try {
+    const addresses = await connection.getAddressesByName(host);
+    const ips: string[] = [];
+    for (let i = 0; i < addresses.length; i++) {
+      const address = addresses[i].address;
+      if (isIpv4(address) && ips.indexOf(address) < 0) {
+        ips.push(address);
+      }
+    }
+    return ips;
+  } catch (error) {
+    return [];
+  }
+}
+
+function sharedIp(a: string[], b: string[]): boolean {
+  for (let i = 0; i < a.length; i++) {
+    if (b.indexOf(a[i]) >= 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// 系统 DNS 给不出任何地址，或给出的地址与 DoH 答案完全不重叠 → 判定被投毒。
+async function refreshDnsHealth(host: string, dohIps: string[]): Promise<boolean> {
+  const systemIps = await systemResolveHost(host);
+  const poisoned = dohIps.length > 0 && (systemIps.length === 0 || !sharedIp(dohIps, systemIps));
+  DNS_HEALTH.set(host, { dohIps: dohIps, systemIps: systemIps, poisoned: poisoned, at: Date.now() });
+  return poisoned;
+}
+
+
+// 诊断导出：把 DoH 动态 IP、系统解析、投毒判定写成 JSON，供真机核对。
+export function writeNetworkStateDump(context: common.UIAbilityContext): string {
+  const lines: string[] = [];
+  const dynKeys = Array.from(DYNAMIC_RULE_IPS.keys());
+  for (let i = 0; i < dynKeys.length; i++) {
+    lines.push('"dyn:' + dynKeys[i] + '":"' + (DYNAMIC_RULE_IPS.get(dynKeys[i]) ?? []).join(',') + '"');
+  }
+  const healthKeys = Array.from(DNS_HEALTH.keys());
+  for (let i = 0; i < healthKeys.length; i++) {
+    const entry = DNS_HEALTH.get(healthKeys[i]);
+    if (entry === undefined) {
+      continue;
+    }
+    lines.push('"health:' + healthKeys[i] + '":"doh=' + entry.dohIps.join(',') + ' system=' +
+      entry.systemIps.join(',') + ' poisoned=' + entry.poisoned.toString() + '"');
+  }
+  lines.push('"fronting":"' + isDomainFrontingActive().toString() + '"');
+  lines.push('"vpn":"' + vpnTunnelActive.toString() + '"');
+  lines.push('"vpnPath":"' + (vpnPathHealthy ? 'healthy' : 'degraded') + '"');
+  lines.push('"vpnRetryAt":"' + vpnUnhealthyUntil.toString() + '"');
+  const json = '{' + lines.join(',') + '}';
+  const path = context.filesDir + '/network_state.json';
+  try {
+    const file = fs.openSync(path, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+    try {
+      fs.writeSync(file.fd, json);
+    } finally {
+      fs.closeSync(file);
+    }
+  } catch (error) {
+  }
+  return path;
+}
+
+export function currentDnsHealthSnapshot(): string {
+  const lines: string[] = [];
+  const keys = Array.from(DNS_HEALTH.keys());
+  for (let i = 0; i < keys.length; i++) {
+    const entry = DNS_HEALTH.get(keys[i]);
+    if (entry === undefined) {
+      continue;
+    }
+    lines.push(keys[i] + ' doh=' + entry.dohIps.join(',') + ' system=' +
+      (entry.systemIps.length === 0 ? '(none)' : entry.systemIps.join(',')) +
+      ' poisoned=' + entry.poisoned.toString());
+  }
+  return lines.join(' | ');
+}
+
+function healthEntryFor(host: string): DnsHealthEntry | undefined {
+  const normalized = host.toLowerCase();
+  const direct = DNS_HEALTH.get(normalized);
+  if (direct !== undefined) {
+    return direct;
+  }
+  const dot = normalized.indexOf('.');
+  if (dot > 0) {
+    return DNS_HEALTH.get(normalized.substring(dot + 1));
+  }
+  return undefined;
+}
+
+function systemDnsLooksPoisonedAnywhere(): boolean {
+  const keys = Array.from(DNS_HEALTH.keys());
+  for (let i = 0; i < keys.length; i++) {
+    const entry = DNS_HEALTH.get(keys[i]);
+    if (entry !== undefined && entry.poisoned) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isSystemDnsPoisoned(host: string): boolean {
+  const entry = healthEntryFor(host);
+  return entry !== undefined && entry.poisoned;
+}
+
+// 刷新 DoH 主机 IP：拉到就更新规则表与健康快照，拉不到保留旧值。
+export async function refreshEhHostIpsFromDoh(): Promise<number> {
+  if (dohRefreshInFlight !== null) {
+    return await dohRefreshInFlight;
+  }
+  dohRefreshInFlight = refreshEhHostIpsFromDohInner();
+  try {
+    return await dohRefreshInFlight;
+  } finally {
+    dohRefreshInFlight = null;
+  }
+}
+
+async function refreshEhHostIpsFromDohInner(): Promise<number> {
+  lastDohRefreshAttemptAt = Date.now();
+  loadDohRuleCache();
+  let updated = 0;
+  for (let i = 0; i < DOH_TRACKED_HOSTS.length; i++) {
+    const host = DOH_TRACKED_HOSTS[i];
+    const ips = await resolveHostViaDoh(host);
+    if (ips.length === 0) {
+      continue;
+    }
+    DYNAMIC_RULE_IPS.set(host, ips);
+    updated++;
+    await refreshDnsHealth(host, ips);
+  }
+  if (updated > 0) {
+    saveDohRuleCache();
+    // 规则内容变了：下次 ensureEhHostRules 必须重新下发。
+    appliedHostRulesKey = '';
+  }
+  appLog.info(undefined, 'NetworkConfig', 'doh host refresh updated=' + updated.toString() +
+    ' | ' + currentDnsHealthSnapshot());
+  return updated;
+}
+
+// 节流触发：启动、网络变化、连续失败都走这里，避免反复打 DoH。
+export function scheduleDohHostRefresh(force: boolean = false): void {
+  const age = Date.now() - lastDohRefreshAttemptAt;
+  if (!force && age < DOH_REFRESH_MIN_INTERVAL_MS) {
+    return;
+  }
+  refreshEhHostIpsFromDoh().catch(() => {
+  });
+}
+
+// upld 域名的专用 DNS 规则：与 built_in_hosts 开关解耦，始终下发。
+// 实测内置 IP 从国内网络可达（ping 95.211.208.236 324ms 0 丢包）。
+let upldDnsRuleApplied: boolean = false;
+
+async function ensureUpldDnsRule(): Promise<void> {
+  if (upldDnsRuleApplied) {
+    return;
+  }
+  const rules: HostRule[] = UPLD_DNS_RULES;
+  if (rules.length === 0) {
+    return;
+  }
+  try {
+    for (let i = 0; i < rules.length; i++) {
+      await connection.addCustomDnsRule(rules[i].host, rules[i].ips);
+    }
+    upldDnsRuleApplied = true;
+  } catch (error) {
+    console.info('[NetworkConfig] upld dns rule failed: ' + String(error));
+  }
+}
+
 async function applyHostRules(key: string): Promise<void> {
   try {
     await removeKnownHostRules();
     const rules: HostRule[] = [];
-    if (appSettingsStore.getValue('built_in_hosts', 'Off') === 'On') {
-      pushRules(rules, BUILT_IN_RULES);
+    const autoFromDoh = dynamicRulesAreUseful() && systemDnsLooksPoisonedAnywhere();
+    if (appSettingsStore.getValue('built_in_hosts', 'Off') === 'On' || autoFromDoh) {
+      pushRules(rules, mergedBuiltInRules());
     }
-    if (appSettingsStore.getValue('built_ex_hosts', 'Off') === 'On') {
-      pushRules(rules, BUILT_EX_RULES);
+    if (appSettingsStore.getValue('built_ex_hosts', 'Off') === 'On' || autoFromDoh) {
+      pushRules(rules, mergedBuiltExRules());
     }
     for (let i = 0; i < rules.length; i++) {
       await connection.addCustomDnsRule(rules[i].host, rules[i].ips);
@@ -1973,8 +2405,8 @@ async function applyHostRules(key: string): Promise<void> {
 async function removeKnownHostRules(): Promise<void> {
   appliedHostRulesKey = '';
   const rules: HostRule[] = [];
-  pushRules(rules, BUILT_IN_RULES);
-  pushRules(rules, BUILT_EX_RULES);
+  pushRules(rules, mergedBuiltInRules());
+  pushRules(rules, mergedBuiltExRules());
   for (let i = 0; i < rules.length; i++) {
     try {
       await connection.removeCustomDnsRule(rules[i].host);

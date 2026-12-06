@@ -1,4 +1,5 @@
 import { common } from '@kit.AbilityKit';
+import { normalizeGalleryLanguageCode } from './GalleryLanguageSupport';
 import { textRecognition } from '@kit.CoreVisionKit';
 import { image } from '@kit.ImageKit';
 import { GalleryInfo } from '../model/GalleryModels';
@@ -100,6 +101,10 @@ export class ReaderComicTranslationService {
     const taskScope = scope.length > 0 ? scope : this.beginScope();
     if (this.isScopeCancelled(taskScope)) {
       return Promise.reject(new Error(READER_TRANSLATION_CANCELLED_MESSAGE));
+    }
+    // 图册本身就是中文时整本不启动 OCR 与翻译，一页都不翻。
+    if (galleryIsKnownChinese(gallery)) {
+      return Promise.reject(new Error(CHINESE_PAGE_SKIP_MESSAGE));
     }
     const baseKey = gallery.gid.toString() + ':' + pageIndex.toString() + ':' + imagePath;
     if (!force) {
@@ -296,6 +301,13 @@ export class ReaderComicTranslationService {
       this.ensureTaskActive(task);
       debug.push('OCR块数量：' + result.blocks.length.toString());
       const lines = collectOcrLines(result.blocks, debug);
+      // F-166：整页中文预判——OCR 出的文本以中文为主时说明本页已是中文，
+      // 不启动翻译（旧实现无语言预判，中文图也被强制翻译）。
+      const allOcrText = lines.map((line: ReaderTranslationLine) => line.sourceText).join(' ');
+      if (isMostlyChinesePageText(allOcrText)) {
+        debug.push('[整页跳过] OCR 文本以中文为主，无需翻译');
+        throw new Error(CHINESE_PAGE_SKIP_MESSAGE);
+      }
       let translationFailure: string = '';
       await Promise.all(lines.map(async (line: ReaderTranslationLine) => {
         this.ensureTaskActive(task);
@@ -464,6 +476,104 @@ function containsReadableOcrText(value: string): boolean {
 
 // 画面里的页码、序号、图标上的单个字母会被 OCR 当成文字行送出。
 // 这类内容机翻只会原样返回，白占一个请求位，还会在画面上叠一层无意义的浮字。
+// F-166 / F-231：整页中文占比判定。
+// 旧规则「汉字占一半就算中文页」会把韩语页（韩文誊文识别不全、汉字词偏多）和
+// 日语页（汉字+假名混合）误判成中文而整页跳过——表现就是「韩语很多不翻译」。
+// 新规则：出现韩文或假名一律不判中文页；只有汉字占文字字符 75% 以上才算。
+export const CHINESE_PAGE_SKIP_MESSAGE: string = '本页已是中文，无需翻译';
+
+// 简体中文特有字（日语常用汉字里不出现或极少出现），用于标题语言判定。
+const SIMPLIFIED_ONLY_CHARS: string = '这个没么样东见说话时过还们吗对会来实现发开关应该给从问题让点觉爱阅读书页见贵买卖头长门问间图览标记下载选择设有错误删除更新闻';
+
+// 图册级语言预判：详情语言字段 > 标题语言标记 > 标题字符特征。
+// 能在打开阅读器前判定就不用逐页 OCR——中文图册整本跳过翻译是最省的做法。
+export function galleryIsKnownChinese(gallery: GalleryInfo): boolean {
+  // 详情语言优先，退回列表页的语言字段（GalleryInfo 里没有 language，只有这两个）。
+  const detailLang = typeof gallery.detailLanguage === 'string' ? gallery.detailLanguage : '';
+  const listLang = typeof gallery.simpleLanguage === 'string' ? gallery.simpleLanguage : '';
+  const code = normalizeGalleryLanguageCode(detailLang.length > 0 ? detailLang : listLang);
+  if (code === 'ZH') {
+    return true;
+  }
+  if (code.length > 0 && code !== 'OT' && code !== 'N/A') {
+    return false;
+  }
+  const title = typeof gallery.title === 'string' ? gallery.title : '';
+  if (title.length === 0) {
+    return false;
+  }
+  if (/\[(?:chinese|中文|汉化|漢化|汉化组|简体|繁体)\]|\((?:chinese|中文|汉化)\)/i.test(title)) {
+    return true;
+  }
+  if (/\[(?:korean|한글|한국|english|japanese)\]|\((?:korean|english|japanese)\)/i.test(title)) {
+    return false;
+  }
+  return looksLikeChineseTitle(title);
+}
+
+function looksLikeChineseTitle(title: string): boolean {
+  let han = 0;
+  let kana = 0;
+  let korean = 0;
+  let simplified = 0;
+  for (let i = 0; i < title.length; i++) {
+    const ch = title.charAt(i);
+    const code = title.charCodeAt(i);
+    if ((code >= 0x4e00 && code <= 0x9fff) || (code >= 0x3400 && code <= 0x4dbf)) {
+      han++;
+      if (SIMPLIFIED_ONLY_CHARS.indexOf(ch) >= 0) {
+        simplified++;
+      }
+    } else if (code >= 0x3040 && code <= 0x30ff) {
+      kana++;
+    } else if (code >= 0xac00 && code <= 0xd7af) {
+      korean++;
+    }
+  }
+  // 假名或韩文出现直接否定；纯汉字标题（日语作品大量如此）不能靠汉字数量判定，
+  // 必须有简体专属字或中文标点才认。
+  if (kana > 0 || korean > 0 || han < 2) {
+    return false;
+  }
+  if (simplified > 0) {
+    return true;
+  }
+  return /[，。？！、“”‘’；：（）]/.test(title);
+}
+
+function isMostlyChinesePageText(value: string): boolean {
+  let cjk = 0;
+  let letters = 0;
+  let korean = 0;
+  let kana = 0;
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    const isCjk = (code >= 0x4e00 && code <= 0x9fff) || (code >= 0x3400 && code <= 0x4dbf);
+    const isKorean = code >= 0xac00 && code <= 0xd7af;
+    const isKana = code >= 0x3040 && code <= 0x30ff;
+    if (isCjk) {
+      cjk++;
+      letters++;
+    } else if (isKorean) {
+      korean++;
+      letters++;
+    } else if (isKana) {
+      kana++;
+      letters++;
+    } else if ((code >= 0x61 && code <= 0x7a) || (code >= 0x41 && code <= 0x5a)) {
+      letters++;
+    }
+  }
+  if (letters === 0) {
+    return false;
+  }
+  // 出现韩文或假名说明不是中文页，宁可多翻一次也不能整页漏翻。
+  if (korean > 0 || kana > 0) {
+    return false;
+  }
+  return cjk * 4 >= letters * 3;
+}
+
 function isTranslatableOcrLine(value: string): boolean {
   const trimmed = value.trim();
   if (!containsReadableOcrText(trimmed)) {

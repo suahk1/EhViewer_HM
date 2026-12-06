@@ -3,8 +3,8 @@ import { bundleManager } from '@kit.AbilityKit';
 // 这两项只作为兜底：界面显示一律走 appVersionName() / appVersionCode()，
 // 从 BundleInfo 运行时读取，避免改了 app.json5 却忘了改常量（曾经出现过
 // 关于页显示 0.1.0、实际安装包是 0.1.1 的情况）。
-export const APP_VERSION_NAME: string = '0.1.0';
-export const APP_VERSION_CODE: number = 100100;
+export const APP_VERSION_NAME: string = '0.1.1';
+export const APP_VERSION_CODE: number = 100101;
 export const TARGET_PLATFORM: string = 'HarmonyOS 26.0.0 / compatible API 6.0.0(20)';
 // 制作者信息：应用由 IFSM 维护，上游为 EhViewer（Android）开源项目。
 export const APP_AUTHOR_NAME: string = 'IFSM';

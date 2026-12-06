@@ -57,6 +57,7 @@ import { DetailComments } from './detail/DetailComments';
 import { PopupScrim } from './PopupScrim';
 import { ConfirmActionOverlay } from './ConfirmActionOverlay';
 import { appDockBottomInset } from './FloatingDock';
+import { reportAppChromeHidden, resetAppChromeHidden } from '../services/AppChromeSignal';
 
 @Component
 export struct GalleryDetailOverlayScene {
@@ -100,7 +101,6 @@ export struct GalleryDetailOverlayScene {
   onSelectPreview: (preview: GalleryPreview) => void = () => {};
   onJumpPreviewPage: (pageIndex: number) => void = (_pageIndex: number) => {};
   onComments: () => void = () => {};
-  onWriteComment: () => void = () => {};
   onVoteComment: (comment: GalleryComment, vote: number) => void = (_comment: GalleryComment, _vote: number) => {};
   onOpenCommentGalleryLink: (url: string) => void = (_url: string) => {};
   onFavorite: () => void = () => {};
@@ -262,7 +262,6 @@ export struct GalleryDetailScene {
   onSelectPreview: (preview: GalleryPreview) => void = () => {};
   onJumpPreviewPage: (pageIndex: number) => void = (_pageIndex: number) => {};
   onComments: () => void = () => {};
-  onWriteComment: () => void = () => {};
   onVoteComment: (comment: GalleryComment, vote: number) => void = (_comment: GalleryComment, _vote: number) => {};
   onOpenCommentGalleryLink: (url: string) => void = (_url: string) => {};
   onFavorite: () => void = () => {};
@@ -302,6 +301,9 @@ export struct GalleryDetailScene {
   @State tagVotePanelVisible: boolean = false;
   @State tagVoteTarget: GalleryTagInfo = createEmptyTagInfo();
   @State toolbarOffsetY: number = 0;
+  // 底坞显隐与外面列表同款（F-136）：同一全局信号、同一滚动联动规则。
+  private lastDetailChromeOffset: number = 0;
+  private detailChromeRestoreUntil: number = 0;
   @StorageProp(MAIN_CONTENT_WIDTH_VP_KEY) contentWidth: number = 360;
   private unregisterTransientBackHandler: () => void = () => {};
   private toolbarRestoring: boolean = false;
@@ -413,7 +415,9 @@ export struct GalleryDetailScene {
 
   private openPreviewJumpPanel(): void {
     const total = this.previewJumpTotalPages();
-    if (!this.isDetailLoaded || total <= 1) {
+    // F-268：断网本地兜底时 isDetailLoaded=false，但本地页同样按 20 格/页分好了，
+    // 只凭页数判断，否则离线只能看第一页。
+    if (total <= 1) {
       return;
     }
     this.previewJumpPageIndex = Math.max(0, Math.min(this.previewJumpPageIndex, total - 1));
@@ -582,7 +586,6 @@ export struct GalleryDetailScene {
                 },
                 translateComments: this.translationEnabled,
                 onComments: this.onComments,
-                onWriteComment: this.onWriteComment,
                 onVoteComment: this.onVoteComment,
                 onOpenGalleryLink: this.onOpenCommentGalleryLink
               })
@@ -626,6 +629,22 @@ export struct GalleryDetailScene {
           })
           .onScrollFrameBegin((offset: number, _state: ScrollState) => {
             return { offsetRemain: this.handleScrollFrame(offset) };
+          })
+          .onDidScroll((_scrollOffset: number, _scrollState: ScrollState) => {
+            // F-137：底坞联动挂在 onDidScroll（此时 offset 已是滚动后的准确值；
+            // onScrollFrameBegin 时刻 currentOffset 还是旧值，delta 失真导致
+            // 详情页拉动不隐藏）。规则与外面列表完全同款。
+            const yOffset = Math.max(0, this.detailScroller.currentOffset().yOffset);
+            const chromeDelta = yOffset - this.lastDetailChromeOffset;
+            this.lastDetailChromeOffset = yOffset;
+            if (yOffset <= 4) {
+              resetAppChromeHidden();
+            } else if (chromeDelta < -1.5) {
+              this.detailChromeRestoreUntil = Date.now() + 500;
+              resetAppChromeHidden();
+            } else if (chromeDelta > 1.5 && Date.now() >= this.detailChromeRestoreUntil) {
+              reportAppChromeHidden(true);
+            }
           })
           .onScrollStop(() => {
             this.onDetailScrollUpdate(this.detailScroller.currentOffset().yOffset);

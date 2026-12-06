@@ -5,6 +5,7 @@ import { ehHistoryStore } from '../services/EhHistoryStore';
 import { ehDownloadStore } from '../services/EhDownloadStore';
 import { themePrimaryColor } from '../shared/AppPalette';
 import { GALLERY_STATUS_REVISION_KEY, galleryStatusStore } from '../services/GalleryStatusStore';
+import { downloadPagesComplete, isLocalDataAbsent } from '../shared/AppRuntime';
 import { remoteStorageDownloadDeletionService } from '../services/RemoteStorageDownloadDeletionService';
 import { ehTagTranslationStore } from '../services/EhTagTranslationStore';
 import {
@@ -94,6 +95,37 @@ function thumbnailRequiresExHentai(url: string): boolean {
 
 let galleryListScrolling: boolean = false;
 let galleryScrollSettleTimer: number = -1;
+// F-209：滚动期间挂起的封面请求必须有「停稳后重新发起」的出口。
+// 旧实现只在卡片挂载时起一个 220ms 定时器检查一次，若那一刻手指仍在滑动，
+// 挂起标记就再也没人消费 —— 卡片永远停在 LoadingProgress，日志里连一次
+// 图片请求都没有。这里维护挂起卡片的唤醒回调，滚动停稳时统一补发。
+const scrollThumbWakeups: Array<() => void> = [];
+
+function registerScrollThumbWakeup(callback: () => void): void {
+  if (scrollThumbWakeups.indexOf(callback) < 0) {
+    scrollThumbWakeups.push(callback);
+  }
+}
+
+function unregisterScrollThumbWakeup(callback: () => void): void {
+  const index = scrollThumbWakeups.indexOf(callback);
+  if (index >= 0) {
+    scrollThumbWakeups.splice(index, 1);
+  }
+}
+
+function wakeScrollThumbnails(): void {
+  if (scrollThumbWakeups.length === 0) {
+    return;
+  }
+  const callbacks = scrollThumbWakeups.slice();
+  for (let i = 0; i < callbacks.length; i++) {
+    try {
+      callbacks[i]();
+    } catch (_error) {
+    }
+  }
+}
 
 // 列表滚动期间冻结卡片比例修正，避免图片加载完成后在滚动中改高度引起网格抖动。
 export function markGalleryListScrolling(): void {
@@ -104,6 +136,7 @@ export function markGalleryListScrolling(): void {
   galleryScrollSettleTimer = setTimeout(() => {
     galleryScrollSettleTimer = -1;
     galleryListScrolling = false;
+    wakeScrollThumbnails();
   }, 180) as number;
 }
 
@@ -163,7 +196,12 @@ export struct GalleryListRow {
     this.cloudOnly = params.cloudOnly === true;
     this.cloudGone = params.cloudGone === true;
     // 已下载标记（F-116）：主页/收藏等列表也能看出这本已下载，不用点进详情才知道。
-    this.downloadedBadge = ehDownloadStore.contains(this.gallery.gid);
+    // F-175：徽章语义=本地真的有文件。此前只查「记录在下载列表」，迁移/清理后
+    // 目录没了仍显示「✓ 已下载」，与「文件缺失」徽章同屏互相矛盾。
+    // F-262：还要页数齐。86/87 这种也打勾，用户看到的就是「没下完却报下载成功」。
+    const badgeItem = ehDownloadStore.getItemByGid(this.gallery.gid);
+    this.downloadedBadge = badgeItem !== undefined && !isLocalDataAbsent(badgeItem) &&
+      downloadPagesComplete(badgeItem);
     const progress = params.progressLabel;
     if (progress !== undefined) {
       this.progressLabel = progress as string;
@@ -374,8 +412,9 @@ export struct GalleryListRow {
     if (language.length > 0) {
       return language;
     }
-    // 纯本地图册没有服务器语言标记，写 "-" 会让人以为是页数缺失，直接标“本地”。
-    return this.localOnly ? uiText('Local') : '-';
+    // 语言数据缺失显示 '-'（匹配/详情回写补齐后自动变真语言），
+    // 不再用「本地」占位字（用户否决）。
+    return '-';
   }
 
   private tagColor(index: number): string {
@@ -427,15 +466,8 @@ export struct GalleryListRow {
           .fontColor(themeSecondaryText())
           .maxLines(1)
           .flexShrink(0)
-        if (this.downloadedBadge) {
-          // F-120 用户要求：联网列表（主页/热门等）里已下载的图册在语言/页数旁打 √。
-          Text(uiText('✓'))
-            .fontSize(this.metaFontSize())
-            .fontWeight(FontWeight.Bold)
-            .fontColor(themePrimaryColor())
-            .maxLines(1)
-            .flexShrink(0)
-        }
+        // F-139：去掉这里的 '✓'——完成标记只保留第二行的「✓ Downloaded」，
+        // 同一张卡片出现两三个勾是重复污染（用户实测反馈）。
         if (this.showReadPageText()) {
           Text(this.readPageText())
             .fontSize(this.metaFontSize())
@@ -662,13 +694,22 @@ export struct GalleryThumb {
   onImageAspectRatio: (aspectRatio: number) => void = (_aspectRatio: number) => {};
 
   @State thumbnailSource: string | image.PixelMap = '';
+  // F-169：滚动期被冻结的请求标记，停稳后补发。
+  private pendingScrollThumb: boolean = false;
   @State loadFailed: boolean = false;
   private cachedUrl: string = '';
   private imageRetryCount: number = 0;
   private thumbnailLease: GalleryThumbnailLease | null = null;
   private thumbnailRequest: number = 0;
   private retryTimer: number = -1;
+  // F-206：系统直连回退的看门狗。Image 组件在「连接挂住」时既不出 onComplete 也不出
+  // onError，卡片会长时间空白；超时就判失败，交给用户点重试。
+  private fallbackTimer: number = -1;
   private mounted: boolean = false;
+  // F-209：滚动停稳后由列表统一唤醒，重发被冻结的封面请求。
+  private scrollWakeup: () => void = () => {
+    this.resumeScrollThumb();
+  };
 
   aboutToAppear(): void {
     this.mounted = true;
@@ -677,6 +718,7 @@ export struct GalleryThumb {
 
   aboutToDisappear(): void {
     this.mounted = false;
+    unregisterScrollThumbWakeup(this.scrollWakeup);
     this.releaseThumbnail();
   }
 
@@ -692,6 +734,7 @@ export struct GalleryThumb {
       clearTimeout(this.retryTimer);
       this.retryTimer = -1;
     }
+    this.clearFallbackWatchdog();
     this.thumbnailSource = '';
     if (this.thumbnailLease !== null) {
       this.thumbnailLease.release();
@@ -699,8 +742,30 @@ export struct GalleryThumb {
     }
   }
 
+  // F-209：滚动停稳后重发被冻结的请求。之前只有卡片挂载时的一次性 220ms 定时器，
+  // 若到期时手指仍在滑动就永久丢弃，卡片会一直停在转圈。
+  private resumeScrollThumb(): void {
+    if (!this.mounted || !this.pendingScrollThumb || galleryListScrolling ||
+      this.thumbnailSource !== '') {
+      return;
+    }
+    this.pendingScrollThumb = false;
+    this.cacheThumb();
+  }
+
   private cacheThumb(): void {
     if (this.cachedUrl === this.url && this.thumbnailLease !== null) {
+      return;
+    }
+    // F-169：滚动中不发新请求（停稳 180ms 后由可见区重新触发），
+    // 避免快速滚动时不可见格与可见格抢带宽——可见区优先。
+    if (galleryListScrolling && this.thumbnailSource === '') {
+      this.pendingScrollThumb = true;
+      registerScrollThumbWakeup(this.scrollWakeup);
+      // 短滚动（停得比定时器早）走这条快路，长滚动由滚动停稳统一唤醒。
+      setTimeout(() => {
+        this.resumeScrollThumb();
+      }, 220) as number;
       return;
     }
     const urlChanged = this.cachedUrl !== this.url;
@@ -742,6 +807,7 @@ export struct GalleryThumb {
       // 系统网络栈与应用的 DoH/hosts 选路完全独立，是最后一条没试过的路。
       this.thumbnailSource = url;
       this.networkFallbackActive = true;
+      this.startFallbackWatchdog(request, url);
       return;
     }
     this.loadFailed = result === null;
@@ -749,6 +815,29 @@ export struct GalleryThumb {
       this.thumbnailSource = result.pixelMap === undefined ? readerLocalImageSource(result.path) : result.pixelMap;
       // Metadata updates are deferred even on memory-cache hits, never from build.
       this.reportThumbnailAspectRatio(result.width, result.height, url, request);
+    }
+  }
+
+  private startFallbackWatchdog(request: number, url: string): void {
+    this.clearFallbackWatchdog();
+    this.fallbackTimer = setTimeout(() => {
+      this.fallbackTimer = -1;
+      if (!this.mounted || request !== this.thumbnailRequest || url !== this.url) {
+        return;
+      }
+      // 定时器到期时 thumbnailSource 还停在直连 URL，说明既没解码成功也没报错：
+      // 直接判失败，避免一直挂白屏。
+      if (this.thumbnailSource === url) {
+        this.networkFallbackActive = false;
+        this.loadFailed = true;
+      }
+    }, 8000) as number;
+  }
+
+  private clearFallbackWatchdog(): void {
+    if (this.fallbackTimer !== -1) {
+      clearTimeout(this.fallbackTimer);
+      this.fallbackTimer = -1;
     }
   }
 
@@ -861,6 +950,7 @@ export struct GalleryThumb {
           .borderRadius(uiControlRadius(this.radiusValue))
           .onComplete((event?: GalleryImageCompleteEvent) => {
             if (event !== undefined && event.loadingStatus === 0) {
+              this.clearFallbackWatchdog();
               this.reportThumbnailAspectRatio(event.width, event.height, this.url, this.thumbnailRequest);
             }
           })
@@ -913,7 +1003,12 @@ export struct GalleryThumbCard {
     this.cloudOnly = params.cloudOnly === true;
     this.cloudGone = params.cloudGone === true;
     // 已下载标记（F-116）：主页/收藏等列表也能看出这本已下载，不用点进详情才知道。
-    this.downloadedBadge = ehDownloadStore.contains(this.gallery.gid);
+    // F-175：徽章语义=本地真的有文件。此前只查「记录在下载列表」，迁移/清理后
+    // 目录没了仍显示「✓ 已下载」，与「文件缺失」徽章同屏互相矛盾。
+    // F-262：还要页数齐。86/87 这种也打勾，用户看到的就是「没下完却报下载成功」。
+    const badgeItem = ehDownloadStore.getItemByGid(this.gallery.gid);
+    this.downloadedBadge = badgeItem !== undefined && !isLocalDataAbsent(badgeItem) &&
+      downloadPagesComplete(badgeItem);
     this.syncThumbnailAspectRatio();
   }
   @Prop selected: boolean = false;
@@ -981,8 +1076,9 @@ export struct GalleryThumbCard {
     if (language.length > 0) {
       return language;
     }
-    // 纯本地图册没有服务器语言标记，写 "-" 会让人以为是页数缺失，直接标“本地”。
-    return this.localOnly ? uiText('Local') : '-';
+    // 语言数据缺失显示 '-'（匹配/详情回写补齐后自动变真语言），
+    // 不再用「本地」占位字（用户否决）。
+    return '-';
   }
 
   @Builder

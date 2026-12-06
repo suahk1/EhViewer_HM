@@ -1,5 +1,7 @@
 ﻿import { GalleryPreview } from '../../model/GalleryModels';
+import { detailPreviewColumnSetting } from '../../shared/AppRuntime';
 import { mainContentWidthFallbackVp } from '../../services/WindowChromeController';
+import { fileIo as fs } from '@kit.CoreFileKit';
 import {
   cachePreviewThumbnail,
   createEmptyPreview,
@@ -55,6 +57,11 @@ export struct DetailPreviews {
   }
 
   private previewColumns(): number {
+    // F-150i：详情预览列数设置——本地/云端详情场景共用同一设置。
+    const fixed = detailPreviewColumnSetting();
+    if (fixed >= 1) {
+      return fixed;
+    }
     const available = Math.max(0, this.contentWidth - 32);
     if (available <= 0 || Number.isNaN(available)) {
       return 2;
@@ -68,10 +75,13 @@ export struct DetailPreviews {
     const available = Math.max(0, this.contentWidth - 32);
     const columns = this.previewColumns();
     const gap = this.previewGap();
-    if (available <= 0 || Number.isNaN(available)) {
+    if (available <= 0 || columns <= 0 || Number.isNaN(available)) {
       return 132;
     }
-    return Math.max(112, Math.floor((available - gap * (columns - 1)) / columns));
+    // F-150i 修复：固定列数下按真实可用宽度均分。原 112 下限在 6 列时把每块
+    // 撑到 112vp，一行只装得下 3 块且行尾留白（用户实测：设 6 显示 3 列+右侧空白）。
+    const computed = Math.floor((available - gap * (columns - 1)) / columns);
+    return Math.max(40, Math.min(computed, Math.floor(available / columns)));
   }
 
   private previewTileHeight(): number {
@@ -99,20 +109,23 @@ export struct DetailPreviews {
         .fontWeight(FontWeight.Medium)
         .fontColor(themePrimaryText())
         .width('100%')
-      Text(this.sectionFailed ? uiText('Previews unavailable') :
-        (!this.isDetailLoaded ? uiText('Loading previews...') :
+      Text(this.sectionFailed && this.previews.length === 0 ? uiText('Previews unavailable') :
+        (this.previews.length === 0 && !this.isDetailLoaded ?
+          uiText('Loading previews...') :
           uiText(this.previews.length.toString() + ' thumbnails / ' + this.previewTotalPages().toString() + ' pages')))
         .fontSize(12)
-        .fontColor(this.isDetailLoaded && this.previewTotalPages() > 1 ?
+        .fontColor(this.previewTotalPages() > 1 ?
           themeAccentTextColor() : themeSecondaryText())
         .width('100%')
         .margin({ top: 6, bottom: 8 })
         .onClick(() => {
-          if (this.isDetailLoaded && this.previewTotalPages() > 1) {
+          // F-268：断网本地兜底时 isDetailLoaded 为 false，但本地页同样分好页了，
+          // 面板必须能打开，否则离线只能看第一页。
+          if (this.previewTotalPages() > 1) {
             this.onOpenJumpPanel();
           }
         })
-      if (this.sectionFailed) {
+      if (this.sectionFailed && this.previews.length === 0) {
         DetailSectionRetry({
           sectionTitle: 'Previews',
           message: this.sectionMessage,
@@ -144,7 +157,7 @@ export struct DetailPreviews {
               preview: preview,
               tileWidth: this.previewTileWidth(),
               imageHeight: this.previewTileHeight(),
-              localFallbackPath: this.localPagePaths[preview.index - 1] ?? '',
+              localFallbackPath: this.localPagePaths[preview.index] ?? '',  // F-140：preview.index 是 0-based（parser 里页码-1），直接对齐本地数组
               onSelectPreview: (selected: GalleryPreview) => {
                 this.onSelectPreview(selected);
               }
@@ -347,13 +360,15 @@ export struct PreviewThumb {
   @State localUrl: string = '';
   @State loadFailed: boolean = false;
   private cachedUrl: string = '';
+  // F-168：可见性懒加载——Flex 网格不是懒加载容器，几百格同时挂载会全部
+  // 触发下载+裁剪（4 并发被瞬间打满），首滚必卡。只有滚进可见区才发请求。
+  @State tileVisible: boolean = false;
 
   aboutToAppear(): void {
-    if (this.preview.imageUrl.length > 0) {
-      this.cacheThumb();
-    } else {
+    if (this.preview.imageUrl.length === 0) {
       this.loadFailed = true;
     }
+    // F-168：请求统一由 onVisibleAreaChange 触发（挂载时会先回调一次初始可见性）。
   }
 
   onPreviewChange(): void {
@@ -385,6 +400,24 @@ export struct PreviewThumb {
     this.localUrl = cachedLocalSource === undefined ? '' : cachedLocalSource;
     this.loadFailed = false;
     if (this.localUrl.length > 0) {
+      return;
+    }
+    // F-138：已下载到本地的图册，本地页存在就直接渲染，不再转圈等网络
+    // （旧实现先走网络缓存，失败才落本地兜底——网络慢时每格都转圈，
+    // 且内存缓存重开即清，重开 APP 依旧转圈）。
+    if (this.localFallbackPath.length > 0) {
+      try {
+        fs.accessSync(this.localFallbackPath);
+        this.localUrl = readerLocalImageSource(this.localFallbackPath);
+        PREVIEW_THUMB_LOCAL_SOURCE_CACHE.set(cacheKey, this.localUrl);
+        this.loadFailed = false;
+        return;
+      } catch (_error) {
+        // 本地页不存在，继续走网络。
+      }
+    }
+    if (!this.tileVisible) {
+      // F-168：不可见不请求，滚进可见区再加载。
       return;
     }
     cachePreviewThumbnail(this.preview, (localPath: string) => {
@@ -454,6 +487,15 @@ export struct PreviewThumb {
     .height(this.heightValue)
     .clip(true)
     .borderRadius(uiRadius(this.radiusValue))
+    // F-168：滚进可见区才发起缩略图请求（挂载时不发），滚出不再触发。
+    .onVisibleAreaChange([0, 0.15], (isVisible: boolean, _currentRatio: number) => {
+      const wasVisible = this.tileVisible;
+      this.tileVisible = isVisible;
+      if (isVisible && !wasVisible && this.preview.imageUrl.length > 0 &&
+        this.localUrl.length === 0 && !this.loadFailed) {
+        this.cacheThumb();
+      }
+    })
   }
 }
 

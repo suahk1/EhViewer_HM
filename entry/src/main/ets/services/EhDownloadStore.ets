@@ -5,6 +5,7 @@ import { preferences } from '@kit.ArkData';
 import { GalleryCategory, GalleryDetail, GalleryInfo, GalleryTagGroup } from '../model/GalleryModels';
 
 import { syncTombstoneStore } from './SyncTombstoneStore';
+import { appLog } from './AppLogService';
 import { ehDownloadFileStore } from './EhDownloadFileStore';
 import {
   cloneGalleryTagGroups,
@@ -23,15 +24,46 @@ const DOWNLOAD_SAVE_DEBOUNCE_MS: number = 500;
 const LOCAL_GALLERY_GID_BASE: number = 7300000000;
 const LOCAL_GALLERY_GID_RANGE: number = 100000000;
 
+// F-177：全角数字/字母转半角。判重前必须做——全角「２」不在 [a-z0-9] 里，
+// 归一化时会被当非法字符删掉，「服が消える２」与「服が消える」于是撞成同一本
+// （实测误报：gid 2738947 被判成 gid 2738946 的重复）。
+export function toHalfWidthAscii(value: string): string {
+  let result: string = '';
+  for (let i = 0; i < value.length; i++) {
+    const code: number = value.charCodeAt(i);
+    if ((code >= 0xFF10 && code <= 0xFF19) || (code >= 0xFF21 && code <= 0xFF3A) ||
+      (code >= 0xFF41 && code <= 0xFF5A)) {
+      result += String.fromCharCode(code - 0xFEE0);
+    } else {
+      result += value.charAt(i);
+    }
+  }
+  return result;
+}
+
 // 图册身份归一：去掉目录名前的 gid、大小写、符号与下划线的差异，
 // 只留下可用于判重的实质字符。同一图册无论来自 DB 还是本地目录都能对上。
 export function normalizeGalleryIdentity(title: string): string {
-  let value = title.trim().toLowerCase();
+  let value = toHalfWidthAscii(title.trim().toLowerCase());
   value = value.replace(/^\d{4,}-/, '');
   value = value.replace(/[\s_~～]+/g, ' ');
   value = value.replace(/[^a-z0-9\u4e00-\u9fff ]+/g, '');
   value = value.replace(/\s+/g, ' ').trim();
   return value;
+}
+
+// F-181：目录名里的真实 gid 前缀（"3322121-标题"）。目录归属以它为准。
+function directoryGidOfPath(path: string): number {
+  if (path.length === 0) {
+    return 0;
+  }
+  const base = lastPathSegment(path);
+  const match = /^(\d{4,})[-_\s]/.exec(base);
+  if (match === null) {
+    return 0;
+  }
+  const gid = Number.parseInt(match[1], 10);
+  return Number.isNaN(gid) ? 0 : gid;
 }
 
 function lastPathSegment(path: string): string {
@@ -84,6 +116,8 @@ export interface DownloadInfo extends GalleryInfo {
   downloaded: number;
   total: number;
   fileSize: number;
+  // finish 时实际缺的页数（total - 本地有效页）。0 或缺省表示完整。
+  missingPages?: number;
 }
 
 export interface DownloadLabel {
@@ -144,6 +178,7 @@ interface StoredDownloadInfo {
   downloaded?: number;
   total?: number;
   fileSize?: number;
+  missingPages?: number;
 }
 
 
@@ -156,6 +191,8 @@ export class EhDownloadStore {
   private context: common.UIAbilityContext | undefined = undefined;
   private items: DownloadInfo[] = [];
   private labels: DownloadLabel[] = [];
+  // F-221：上一次成功落盘的 gid 快照，用来发现「写入后记录凭空少了」。
+  private lastSavedGids: number[] = [];
   private loaded: boolean = false;
   private loadPromise: Promise<void> | null = null;
   private listeners: DownloadStoreSubscription[] = [];
@@ -182,6 +219,131 @@ export class EhDownloadStore {
 
   getItems(): DownloadInfo[] {
     return cloneDownloadInfos(this.items);
+  }
+
+  // F-167：缩略图自愈专用——getItems 返回深拷贝，外部改副本永远写不回。
+  // 按 gid 直接更新 store 内部记录的 thumb 字段，调用方随后 save 落盘。
+  // F-174：清掉失效的本地目录绑定（跨机残留/目录被清理）——archiveUri 归空后
+  // 显示层按「本地缺失」处理，不再显示半截进度。
+  clearArchiveUri(gid: number): boolean {
+    const index = this.findIndex(gid);
+    if (index < 0) {
+      return false;
+    }
+    this.items[index].archiveUri = '';
+    this.notifyChanged();
+    return true;
+  }
+
+  // F-174：按本地事实校准已下载页数——目录里有几张就是 finished 几张，
+  // total/pages 不动（云端页数由 gdata 页数核对管理，只升不降）。
+  calibrateFinishedCount(gid: number, finished: number): boolean {
+    const index = this.findIndex(gid);
+    if (index < 0 || finished <= 0) {
+      return false;
+    }
+    const item = this.items[index];
+    const missing = item.total > 0 ? Math.max(0, item.total - finished) : 0;
+    if ((item.missingPages ?? 0) !== missing) {
+      item.missingPages = missing;
+      this.notifyChanged();
+    }
+    if (item.finished === finished) {
+      return false;
+    }
+    item.finished = finished;
+    item.downloaded = finished;
+    // 对账算出真实页数后，缺页提示必须跟着改，否则界面仍报「完整」。
+    if (item.total > 0 && item.finished >= item.total &&
+      item.state !== DownloadState.Downloading && item.state !== DownloadState.Wait) {
+      item.state = DownloadState.Finish;
+    }
+    this.notifyChanged();
+    return true;
+  }
+
+  updateThumbnailUrl(gid: number, thumbUrl: string): boolean {
+    for (let i = 0; i < this.items.length; i++) {
+      if (this.items[i].gid === gid) {
+        this.items[i].thumb = thumbUrl;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // F-171：元数据自愈回填——getItems 返回深拷贝，自愈在副本上合并出全字段后
+  // 用本方法写回内部数据。只填缺失字段、不覆盖已有值（保守合并）。
+  // 覆盖字段：thumb（断链换 URL）/uploader/category/rating/posted/titleJpn。
+  applyHealedMetadata(healed: DownloadInfo[]): number {
+    let applied = 0;
+    for (let i = 0; i < healed.length; i++) {
+      const idx = this.findIndex(healed[i].gid);
+      if (idx < 0) {
+        continue;
+      }
+      const item = this.items[idx];
+      let touched = false;
+      const thumb = healed[i].thumb;
+      // F-184：本地封面有效时绝不拿云端 URL 覆盖——覆盖后卡片改走网络，
+      // 网络一失败就永远转圈（用户实测：已下载的图册列表一直转圈，
+      // 点进去一次才恢复，因为那时才重新生成本地封面）。
+      const currentThumb = item.thumb ?? '';
+      let currentThumbIsLocal = false;
+      if (currentThumb.startsWith('/')) {
+        try {
+          currentThumbIsLocal = fs.accessSync(currentThumb);
+        } catch (_error) {
+          currentThumbIsLocal = false;
+        }
+      }
+      // F-205：值相同不算变更。上一版只判「当前不是有效本地封面」就无条件写回，
+      // 394 条里 265 条 thumb 本来就是同一个 http URL，于是每轮核对都报 applied=265，
+      // 进而每次打开下载页都落盘 692KB 并广播全列表。
+      if (thumb !== undefined && thumb.length > 0 && thumb.startsWith('http') && !currentThumbIsLocal &&
+        currentThumb !== thumb) {
+        item.thumb = thumb;
+        touched = true;
+      }
+      const uploader = healed[i].uploader;
+      if (uploader !== undefined && uploader.length > 0 &&
+        (item.uploader === undefined || item.uploader.length === 0)) {
+        item.uploader = uploader;
+        touched = true;
+      }
+      if (healed[i].category > 0 && (item.category === undefined || item.category <= 0)) {
+        item.category = healed[i].category;
+        touched = true;
+      }
+      if (healed[i].rating > 0 && (item.rating === undefined || item.rating <= 0)) {
+        item.rating = healed[i].rating;
+        touched = true;
+      }
+      const posted = healed[i].posted;
+      if (posted !== undefined && posted.length > 0 &&
+        (item.posted === undefined || item.posted.length === 0)) {
+        item.posted = posted;
+        touched = true;
+      }
+      const titleJpn = healed[i].titleJpn;
+      if (titleJpn !== undefined && titleJpn.length > 0 &&
+        (item.titleJpn === undefined || item.titleJpn.length === 0)) {
+        item.titleJpn = titleJpn;
+        touched = true;
+      }
+      // F-173：页数修复——gdata filecount 是云端真实页数，历史 bug 把 total
+      // 改小过（几十页变几页），只升不降地恢复。
+      const healedPages = healed[i].pages > 0 ? healed[i].pages : healed[i].total;
+      if (healedPages > 0 && (item.total === undefined || item.total <= 0 || item.total < healedPages)) {
+        item.total = healedPages;
+        item.pages = healedPages;
+        touched = true;
+      }
+      if (touched) {
+        applied++;
+      }
+    }
+    return applied;
   }
 
   getGalleryIds(): number[] {
@@ -318,6 +480,24 @@ export class EhDownloadStore {
     }
     const item = this.items[index];
     let changed = false;
+    // F-262：在线图册的页数以详情为准。目录里数出几张就写几张，会把「29 页只下到 3 张」
+    // 洗成 pages=3/total=3/finished=3 —— 列表当场 3/3 + 打勾，缺的 26 页再也报不出来。
+    // 这条只服务本地图档（页数只能从磁盘数出来），在线记录一律不改页数。
+    const onlineTotal = item.gid > 0 ? (item.total > 0 ? item.total : item.pages) : 0;
+    if (onlineTotal > 0) {
+      if (fileSize > 0 && item.fileSize !== fileSize) {
+        item.fileSize = fileSize;
+        changed = true;
+      }
+      if (thumb.length > 0 && item.thumb !== thumb) {
+        item.thumb = thumb;
+        changed = true;
+      }
+      if (changed) {
+        this.notifyChanged();
+      }
+      return changed;
+    }
     if (pages > 0 && (item.pages !== pages || item.total !== pages || item.finished !== pages ||
       item.downloaded !== pages)) {
       item.pages = pages;
@@ -425,7 +605,10 @@ export class EhDownloadStore {
       const existing = this.items[byGid];
       const merged = cloneDownloadInfo(incoming);
       // 本机已有的目录、进度、完成态优先，避免备份里的旧状态覆盖掉真实文件。
-      if (existing.archiveUri.length > 0) {
+      // F-142 实证修复（用户抓的幽灵绑定）：旧 archiveUri 指向的目录磁盘上
+      // 不存在（换机/迁移死路径）时，必须采纳扫描刚找到的有效目录——
+      // 无条件保留旧值会让扫描永远修不好这条记录，列表里点开就是无图。
+      if (existing.archiveUri.length > 0 && this.directoryHasImages(existing.archiveUri)) {
         merged.archiveUri = existing.archiveUri;
       }
       if (existing.state === DownloadState.Finish || existing.finished > 0) {
@@ -535,9 +718,21 @@ export class EhDownloadStore {
     if (thumb.length > 0) {
       item.thumb = thumb;
     }
+    // F-173（用户实测「几十页变几页」）：目录绑定只修文件位置，绝不覆盖记录的
+    // 云端页数——对账的标题归一化匹配会把「同作品不同版本」的目录撞到一起
+    // （中文版/其他语种页数不同），覆盖后几十页变几页且 finished 被虚标。
+    // 目录页数只在记录没有页数时作为兜底；finished/downloaded 保持原值。
+    // 目录页数只会「补缺」和「升」不会「降」：记录页数可能被历史 bug 改小，
+    // 目录里的真实文件数是本地事实；云端页数随后由 gdata 矫正（同样只升不降）。
+    // finished/downloaded=目录图片数（本地事实：目录里有几张就是已下载几张）。
     if (pageCount > 0) {
-      item.total = pageCount;
-      item.pages = pageCount;
+      if (item.total === undefined || item.total <= 0) {
+        item.total = pageCount;
+        item.pages = pageCount;
+      } else if (item.total < pageCount) {
+        item.total = pageCount;
+        item.pages = pageCount;
+      }
       item.finished = pageCount;
       item.downloaded = pageCount;
     }
@@ -680,6 +875,21 @@ export class EhDownloadStore {
     return merged;
   }
 
+  // F-184：本地封面回写。已下载的图册封面必须是沙箱内的真实文件，
+  // 不能用云端 thumb URL——网络一抖列表就永远转圈。
+  setThumb(gid: number, thumb: string): boolean {
+    const index = this.findIndex(gid);
+    if (index < 0) {
+      return false;
+    }
+    if ((this.items[index].thumb ?? '') === thumb) {
+      return false;
+    }
+    this.items[index].thumb = thumb;
+    this.scheduleNotifyChanged(this.items[index]);
+    return true;
+  }
+
   setCloudState(gid: number, state: string): boolean {
     const index = this.findIndex(gid);
     if (index < 0 || this.items[index].cloudState === state) {
@@ -690,7 +900,24 @@ export class EhDownloadStore {
     return true;
   }
 
+  private findByGid(gid: number): DownloadInfo | null {
+    for (let i = 0; i < this.items.length; i++) {
+      if (this.items[i].gid === gid) {
+        return this.items[i];
+      }
+    }
+    return null;
+  }
+
   removeGallery(gid: number): void {
+    const target = this.findByGid(gid);
+    // F-221：删除必须留痕（谁、哪条、什么状态）。tombstone 只记 downloads section 的 gid，
+    // 不记状态和来源，光看 tombstone 分不清「用户删的」还是「清理误删的」。
+    if (target !== null) {
+      appLog.info(this.context, 'DownloadStore', 'remove gid=' + gid.toString() +
+        ' state=' + target.state.toString() + ' finished=' + target.finished.toString() + '/' +
+        target.total.toString() + ' title=' + target.title);
+    }
     const next: DownloadInfo[] = [];
     for (let i = 0; i < this.items.length; i++) {
       if (this.items[i].gid !== gid) {
@@ -763,6 +990,7 @@ export class EhDownloadStore {
         incoming.downloaded = local.downloaded;
         incoming.total = local.total > 0 ? local.total : incoming.total;
         incoming.archiveUri = local.archiveUri;
+        incoming.missingPages = local.missingPages ?? 0;
         this.items[index] = incoming;
         changed++;
       }
@@ -805,6 +1033,27 @@ export class EhDownloadStore {
     if (previousThumb.startsWith('/') || previousThumb.startsWith('file://')) {
       updated.thumb = previousThumb;
     }
+    // F-138 元数据保护：详情部分加载/网络失败时回写的残缺对象会把已有元数据
+    // 清空（用户实测：语言/发布时间「突然丢失」，详情页当时正报无法连上服务器）。
+    // 传入对象的元数据为空时一律保留旧值，空数据永远覆盖不掉真数据。
+    if (updated.posted === undefined || updated.posted.length === 0) {
+      updated.posted = previous.posted;
+    }
+    if (updated.simpleLanguage === undefined || updated.simpleLanguage.length === 0) {
+      updated.simpleLanguage = previous.simpleLanguage;
+    }
+    if (updated.uploader === undefined || updated.uploader.length === 0) {
+      updated.uploader = previous.uploader;
+    }
+    if (updated.category === undefined || updated.category <= 0) {
+      updated.category = previous.category;
+    }
+    if (updated.rating === undefined || updated.rating <= 0) {
+      updated.rating = previous.rating;
+    }
+    if (updated.title === undefined || updated.title.length === 0) {
+      updated.title = previous.title;
+    }
     this.items[index] = updated;
     this.notifyChanged();
   }
@@ -817,6 +1066,44 @@ export class EhDownloadStore {
       return;
     }
     this.items[index].time = time;
+    this.notifyChanged();
+  }
+
+  // F-138：本地/迁移记录补发布日期（目录文件 mtime 推算），列表行不再空着时间。
+  setPosted(gid: number, posted: string): void {
+    const index = this.findIndex(gid);
+    if (index < 0 || posted.length === 0 || this.items[index].posted === posted) {
+      return;
+    }
+    this.items[index].posted = posted;
+    this.notifyChanged();
+  }
+
+  // F-138：本地记录从标题语言标记（[Chinese] 等）补 simpleLanguage，列表行不再只有 '-'。
+  setSimpleLanguage(gid: number, language: string): void {
+    const index = this.findIndex(gid);
+    if (index < 0 || language.length === 0) {
+      return;
+    }
+    const current = this.items[index].simpleLanguage;
+    if (current !== undefined && current.length > 0) {
+      return;
+    }
+    this.items[index].simpleLanguage = language;
+    this.notifyChanged();
+  }
+
+  // F-138：从图册目录 meta 文件补标签分组（本地记录换机后标签不丢）。
+  setDetailTags(gid: number, groups: GalleryTagGroup[]): void {
+    const index = this.findIndex(gid);
+    if (index < 0 || groups.length === 0) {
+      return;
+    }
+    const existing = this.items[index].detailTags;
+    if (existing !== undefined && existing.length > 0) {
+      return;
+    }
+    this.items[index].detailTags = groups;
     this.notifyChanged();
   }
 
@@ -851,6 +1138,21 @@ export class EhDownloadStore {
     item.downloaded = downloaded;
     item.total = total;
     this.scheduleNotifyChanged(item);
+  }
+
+  // 记录完成后仍缺的页数。0 表示完整；界面据此提示「缺 N 页」并提供补下。
+  setMissingPages(gid: number, count: number): void {
+    const index = this.findIndex(gid);
+    if (index < 0) {
+      return;
+    }
+    const normalized = Math.max(0, Math.round(count));
+    const item = this.items[index];
+    if ((item.missingPages ?? 0) === normalized) {
+      return;
+    }
+    item.missingPages = normalized;
+    this.notifyChanged();
   }
 
   setTransfer(gid: number, speed: number, remaining: number): void {
@@ -1039,13 +1341,17 @@ export class EhDownloadStore {
     if (index < 0) {
       return false;
     }
-    const state = this.items[index].state;
-    if (state === DownloadState.Finish || state === DownloadState.Wait || state === DownloadState.Downloading) {
+    const item = this.items[index];
+    const state = item.state;
+    // 已完成但页数不满（缺页）的记录必须允许重新入队，否则「点此补下」永远无效；
+    // 只有真正下满的 Finish 才跳过。
+    if ((state === DownloadState.Finish && !isDownloadIncomplete(item)) ||
+      state === DownloadState.Wait || state === DownloadState.Downloading) {
       return false;
     }
-    this.items[index].state = DownloadState.Wait;
-    this.items[index].speed = 0;
-    this.items[index].remaining = 0;
+    item.state = DownloadState.Wait;
+    item.speed = 0;
+    item.remaining = 0;
     this.notifyChanged();
     return true;
   }
@@ -1060,13 +1366,15 @@ export class EhDownloadStore {
       if (index < 0) {
         continue;
       }
-      const state = this.items[index].state;
-      if (state === DownloadState.Finish || state === DownloadState.Wait || state === DownloadState.Downloading) {
+      const item = this.items[index];
+      const state = item.state;
+      if ((state === DownloadState.Finish && !isDownloadIncomplete(item)) ||
+        state === DownloadState.Wait || state === DownloadState.Downloading) {
         continue;
       }
-      this.items[index].state = DownloadState.Wait;
-      this.items[index].speed = 0;
-      this.items[index].remaining = 0;
+      item.state = DownloadState.Wait;
+      item.speed = 0;
+      item.remaining = 0;
       queued++;
       changed = true;
     }
@@ -1169,13 +1477,27 @@ export class EhDownloadStore {
         return;
       }
 
+      // F-221：这里过去是静默丢弃——token 为空又不是本地合成 gid 的记录直接消失，
+      // 库里条数变少但日志一条不留，记录「自己没了」永远查不出原因。
+      // 现在把被丢弃的 gid 全部记下来，加载结束打一条汇总。
+      const droppedGids: number[] = [];
+      let droppedNoGid: number = 0;
       for (let i = 0; i < parsed.length; i++) {
         const item = storedToDownloadInfo(parsed[i]);
         // 本地图档没有 token，靠合成 gid 区分，不能当作脏数据丢掉。
         const isLocalGallery = item.token.length === 0 && item.gid >= LOCAL_GALLERY_GID_BASE;
         if (item.gid > 0 && (item.token.length > 0 || isLocalGallery)) {
           this.items.push(item);
+        } else if (item.gid > 0) {
+          droppedGids.push(item.gid);
+        } else {
+          droppedNoGid++;
         }
+      }
+      if (droppedGids.length > 0 || droppedNoGid > 0) {
+        appLog.warn(context, 'DownloadStore', 'load dropped ' + (droppedGids.length + droppedNoGid).toString() +
+          ' of ' + parsed.length.toString() + ' records (empty token, not local gid): gids=[' +
+          droppedGids.join(',') + '] invalidGid=' + droppedNoGid.toString());
       }
       const reconciled = this.reconcileCompletedStates();
       this.loadLabels(rawLabels);
@@ -1199,6 +1521,15 @@ export class EhDownloadStore {
         item.state !== DownloadState.Missing) {
         item.state = DownloadState.Finish;
         changed = true;
+      }
+      // 旧记录没有 missingPages 字段：已完成的按 finished/total 补一次，
+      // 否则界面上「139 页只下到 129」会被当成完整打开。
+      if (item.state === DownloadState.Finish && item.total > 0) {
+        const missing = Math.max(0, item.total - item.finished);
+        if ((item.missingPages ?? 0) !== missing) {
+          item.missingPages = missing;
+          changed = true;
+        }
       }
     }
     // 进程重启后不可能还有活跃下载：残留的 downloading 归为等待，避免列表顶部
@@ -1234,11 +1565,22 @@ export class EhDownloadStore {
       item.remaining = 0;
       changed = true;
     }
-    // 本地图册（服务器没有记录）只要目录是空的就整条移除：它没有任何内容可看，
-    // 留着只会让列表里全是点开没图的条目。只删记录，不动磁盘。
+    // 本地图册（服务器没有记录）目录绑定失败时不再整条移除：下载进度完整
+    // （finished >= total > 0）的记录带着完整元数据，目录可能只是暂时解析不到
+    // （权限/路径/位置变化），静默删掉记录等于丢失一条已下载作品（F-129：
+    // 34 条完整下载的云朵记录降级后在此被误删）。统一只打 Missing 标记保留，
+    // 由「扫描本地文件夹」/「重新匹配」按目录与 metadata 自愈；真正想删记录
+    // 走列表手动删除，不在这里静默处理。只改标记，不动磁盘。
     for (let i = this.items.length - 1; i >= 0; i--) {
       const item = this.items[i];
       if (item.token.length === 0 && item.state === DownloadState.Missing) {
+        if (item.total > 0 && item.finished >= item.total) {
+          continue;
+        }
+        // F-221：这条 splice 不写 tombstone、过去也不留日志 —— 记录消失最难追的一处。
+        appLog.warn(this.context, 'DownloadStore', 'reconcile dropped local record gid=' + item.gid.toString() +
+          ' finished=' + item.finished.toString() + '/' + item.total.toString() +
+          ' archive=' + item.archiveUri + ' title=' + item.title);
         this.items.splice(i, 1);
         changed = true;
       }
@@ -1257,12 +1599,28 @@ export class EhDownloadStore {
       if (resolved.length === 0 || !this.directoryHasImages(resolved)) {
         return false;
       }
+      // 目录名带真实 gid 且属于别的记录时不许抢：否则两条记录共享一份图片，
+      // 页数对不上（实测 1405866/4023670/2768425 三条被标题匹配绑到别人的目录）。
+      const dirGid = directoryGidOfPath(resolved);
+      if (dirGid > 0 && dirGid !== item.gid && this.directoryBoundToOther(item.gid, resolved)) {
+        return false;
+      }
       item.archiveUri = resolved;
       item.fileSize = ehDownloadFileStore.directorySizeByPath(resolved);
       return true;
     } catch (error) {
       return false;
     }
+  }
+
+  // F-185：目录是否已被另一条记录真的绑着（而不是「库里有那条 gid」）。
+  private directoryBoundToOther(gid: number, directory: string): boolean {
+    for (let i = 0; i < this.items.length; i++) {
+      if (this.items[i].gid !== gid && this.items[i].archiveUri === directory) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private directoryHasImages(directory: string): boolean {
@@ -1316,7 +1674,31 @@ export class EhDownloadStore {
       } catch (error) {
         throw new Error(String(error));
       }
+      // F-221：单 key 全量覆盖写，任何「读-改-写」拿旧快照就会整条覆盖。
+      // 每次落盘比对 gid 集合：只记消失/新增，正常下载不会触发，一旦少了立刻能定位。
+      this.logPersistDiff(context, this.items.length);
       savedRevision = targetRevision;
+    }
+  }
+
+  // F-221：落盘后比对 gid 集合。下载库是单 key 全量覆盖写，丢记录只会体现为
+  // 「少了几条」，没有对比就无从发现。只记消失项，正常下载/新增不打日志。
+  private logPersistDiff(context: common.UIAbilityContext, total: number): void {
+    const current: number[] = [];
+    for (let i = 0; i < this.items.length; i++) {
+      current.push(this.items[i].gid);
+    }
+    const currentSet = new Set<number>(current);
+    const lost: number[] = [];
+    for (let i = 0; i < this.lastSavedGids.length; i++) {
+      if (!currentSet.has(this.lastSavedGids[i])) {
+        lost.push(this.lastSavedGids[i]);
+      }
+    }
+    this.lastSavedGids = current;
+    if (lost.length > 0) {
+      appLog.warn(context, 'DownloadStore', 'persist lost ' + lost.length.toString() + ' record(s), now=' +
+        total.toString() + ' gids=[' + lost.join(',') + ']');
     }
   }
 
@@ -1372,11 +1754,21 @@ export class EhDownloadStore {
   }
 
   private emitChanged(): void {
-    galleryStatusStore.syncDownloads(this.items.map((item: DownloadInfo) => item.gid));
+    // 卡片状态同步只是附属副作用：它抛错不能让下载列表的监听器收不到通知
+    // （实测补下期间列表停在旧状态，就是这类中断的表现）。
+    try {
+      galleryStatusStore.syncDownloads(this.items.map((item: DownloadInfo) => item.gid));
+    } catch (syncError) {
+      console.warn('[DownloadStore] syncDownloads failed: ' + String(syncError));
+    }
     const items = this.getItems();
     const labels = this.getLabels();
     for (let i = 0; i < this.listeners.length; i++) {
-      this.listeners[i].listener(items, labels);
+      try {
+        this.listeners[i].listener(items, labels);
+      } catch (listenerError) {
+        console.warn('[DownloadStore] listener failed: ' + String(listenerError));
+      }
     }
   }
 
@@ -1481,7 +1873,8 @@ function storedToDownloadInfo(item: StoredDownloadInfo): DownloadInfo {
     finished: typeof item.finished === 'number' ? item.finished : 0,
     downloaded: typeof item.downloaded === 'number' ? item.downloaded : 0,
     total: typeof item.total === 'number' ? item.total : (typeof item.pages === 'number' ? item.pages : 0),
-    fileSize: typeof item.fileSize === 'number' ? item.fileSize : -1
+    fileSize: typeof item.fileSize === 'number' ? item.fileSize : -1,
+    missingPages: typeof item.missingPages === 'number' ? Math.max(0, item.missingPages) : 0
   };
 }
 
@@ -1506,6 +1899,12 @@ function normalizeLabel(label: string): string {
     return '';
   }
   return normalized.length > 40 ? normalized.substring(0, 40).trim() : normalized;
+}
+
+// 已完成但页数不满（缺页）。这类记录允许重新入队，走 resume 只补缺的页。
+function isDownloadIncomplete(item: DownloadInfo): boolean {
+  const total = item.total > 0 ? item.total : item.pages;
+  return total > 0 && item.finished < total;
 }
 
 function cloneDownloadInfos(items: DownloadInfo[]): DownloadInfo[] {
@@ -1551,7 +1950,8 @@ function cloneDownloadInfo(item: DownloadInfo): DownloadInfo {
     finished: item.finished,
     downloaded: item.downloaded,
     total: item.total,
-    fileSize: item.fileSize
+    fileSize: item.fileSize,
+    missingPages: item.missingPages ?? 0
   };
 }
 

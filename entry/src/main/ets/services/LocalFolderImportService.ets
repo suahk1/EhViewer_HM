@@ -1,11 +1,14 @@
 import { common } from '@kit.AbilityKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
-import { GalleryInfo, GallerySite } from '../model/GalleryModels';
-import { ehDownloadFileStore, galleryImageNames, RestoredDownloadGallery } from './EhDownloadFileStore';
-import { DownloadState, ehDownloadStore, normalizeGalleryIdentity } from './EhDownloadStore';
+import { util } from '@kit.ArkTS';
+import { GalleryInfo, GallerySite, GalleryTagGroup } from '../model/GalleryModels';
+import { cloneGalleryTagGroups, galleryDetailTags } from '../shared/GalleryTagSupport';
+import { ehDownloadFileStore, galleryImageNames, invalidateDownloadRootIndex, RestoredDownloadGallery } from './EhDownloadFileStore';
+import { DownloadInfo, DownloadState, ehDownloadStore, normalizeGalleryIdentity } from './EhDownloadStore';
 import { EhHttpClient, GalleryListLoadResult } from './EhHttpClient';
 import { ListUrlBuilder, gallerySiteCandidates } from './EhUrl';
 import { appKeepAlive } from './AppKeepAlive';
+import { appLog } from './AppLogService';
 import {
   directoryModifiedTimeMs,
   ensureDirectory,
@@ -20,6 +23,15 @@ const LOCAL_THUMB_ROOT: string = 'local_thumbs';
 
 const SCAN_LOG_NAME: string = 'download_scan.log';
 let scanLogBuffer: string[] = [];
+
+// 目录 token 是本地识别串，诊断日志里没必要整串落盘，截断到前 4 位。
+function maskLocalToken(value: string): string {
+  const trimmed = value.trim();
+  if (trimmed.length <= 4) {
+    return '***';
+  }
+  return trimmed.substring(0, 4) + '***';
+}
 
 export function logScan(line: string): void {
   scanLogBuffer.push(new Date().toISOString() + ' ' + line);
@@ -97,14 +109,15 @@ async function importLocalGalleryFolderInner(context: common.UIAbilityContext, f
   }
   const folderPath = normalizeFolderPath(folderUri);
   await ehDownloadStore.load(context);
-  const directories = collectGalleryDirectories(folderPath);
+  const directories = await collectGalleryDirectories(folderPath);
   report.folders = directories.length;
   if (directories.length <= 0) {
     return report;
   }
   const client = new EhHttpClient();
-  // 扫描是同步 IO 密集操作（每目录 listFileSync + 封面复制）。每 5 个目录让出
-  // 一次主线程，否则大库扫描期间 UI 完全冻结（F-118：卡顿后闪退的缓解项）。
+  // 扫描是同步 IO 密集操作（每目录 listFileSync + 封面复制）。每 2 个目录让出
+  // 一次主线程（F-134 从 5 收紧：459 目录扫描时圆圈动画不能停滞），否则大库
+  // 扫描期间 UI 完全冻结（F-118：卡顿后闪退的缓解项）。
   let yieldCounter = 0;
   for (let i = 0; i < directories.length; i++) {
     if (onProgress !== undefined) {
@@ -112,7 +125,7 @@ async function importLocalGalleryFolderInner(context: common.UIAbilityContext, f
     }
     await importOneDirectory(context, directories[i], site, client, report);
     yieldCounter++;
-    if (yieldCounter >= 5) {
+    if (yieldCounter >= 2) {
       yieldCounter = 0;
       await new Promise<void>((resolve: () => void) => {
         setTimeout(resolve, 0);
@@ -120,6 +133,8 @@ async function importLocalGalleryFolderInner(context: common.UIAbilityContext, f
     }
   }
   await ehDownloadStore.save(context);
+  // F-176：目录内容变了，存在性判定用的根目录索引必须重建，否则列表沿用旧快照。
+  invalidateDownloadRootIndex();
   flushScanLog(context, 'local folder import: folders=' + report.folders.toString() +
     ' added=' + report.added.toString() + ' matched=' + report.matched.toString() +
     ' local=' + report.localOnly.toString() + ' dup=' + report.duplicated.toString() +
@@ -145,12 +160,11 @@ async function importOneDirectory(context: common.UIAbilityContext, source: Loca
     gid = galleryIdFromName(source.name);
   }
   if (gid > 0 && ehDownloadStore.contains(gid)) {
-    // 同 gid 记录已存在。换机/迁移后记录里的目录可能已失效（列表有名字、
-    // 无预览图、详情无图）：这份真实目录若有效就绑回去，空壳记录恢复阅读。
-    const thumb = ensureLocalThumbnail(context, source.path, source.name);
-    const rebound = ehDownloadStore.rebindMissingDirectory(gid, source.path, images.length, thumb);
-    logScan('dir=' + source.name + ' gid=' + gid.toString() + ' -> duplicated' +
-      (rebound ? ' -> rebound missing directory' : ' -> existing directory intact'));
+    // 同 gid 记录已存在：绑定没失效就只登记判定；绑定已失效（换机/迁移/导出再导入
+    // 后 archiveUri 为空）就地把目录认回去——否则显示层按空 archiveUri 判定，
+    // 整批「图片就在根目录里」的记录会集体报文件缺失。
+    bindExistingRecordDirectory(gid, source.path, images.length);
+    logScan('dir=' + source.name + ' gid=' + gid.toString() + ' -> duplicated (record exists)');
     report.duplicated++;
     return;
   }
@@ -166,8 +180,35 @@ async function importOneDirectory(context: common.UIAbilityContext, source: Loca
 
   const title = localTitle(source.name, inspected);
   logScan('dir=' + source.name + ' images=' + images.length.toString() + ' gid=' + gid.toString() +
-    ' token=' + localToken + ' -> local title=' + title);
+    ' token=' + maskLocalToken(localToken) + ' -> local title=' + title);
   addLocalGallery(context, source, title, images.length, report);
+}
+
+// F-176：目录已经属于一条既有记录（同 gid），但记录上的 archiveUri 为空或指向
+// 已不存在的路径时，把目录重新绑回去并校准页数。绑定有效时一律不动，
+// 避免同一 gid 的两个目录互相抢绑定。
+function bindExistingRecordDirectory(gid: number, directory: string, images: number): void {
+  const existing: DownloadInfo | undefined = ehDownloadStore.getItemByGid(gid);
+  if (existing === undefined) {
+    return;
+  }
+  const current: string = existing.archiveUri ?? '';
+  if (current.length > 0 && isDirectory(current)) {
+    return;
+  }
+  ehDownloadStore.setStorage(gid, directory, existing.fileSize);
+  const pages: number = existing.total > 0 ? existing.total : existing.pages;
+  if (pages > 0 && images > 0) {
+    ehDownloadStore.calibrateFinishedCount(gid, images > pages ? pages : images);
+    if (images < pages) {
+      ehDownloadStore.setState(gid, DownloadState.Failed);
+    }
+  } else if (images > 0) {
+    ehDownloadStore.setProgress(gid, images, images, images);
+    ehDownloadStore.setState(gid, DownloadState.Finish);
+  }
+  logScan('  -> bound existing record gid=' + gid.toString() + ' dir=' + directory +
+    ' images=' + images.toString());
 }
 
 function addMatchedGallery(context: common.UIAbilityContext, source: LocalGalleryDirectory, gallery: GalleryInfo,
@@ -252,6 +293,42 @@ function addLocalGallery(context: common.UIAbilityContext, source: LocalGalleryD
 }
 
 // 本地图档的缩略图取目录里的第一页，复制到应用私有目录，避免影响阅读器页序。
+// F-184：把「有目录但封面是 http/断链」的记录改成沙箱内首图封面。
+// 放在应用启动时跑（EntryAbility），不依赖任何页面挂载——用户第一次进列表就该有图。
+export function repairLocalGalleryCovers(context: common.UIAbilityContext): number {
+  let repaired = 0;
+  let candidates = 0;
+  const items = ehDownloadStore.getItems();
+  console.info('[CoverRepair] start items=' + items.length.toString() + ' filesDir=' + context.filesDir);
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    const dir = item.archiveUri ?? '';
+    if (dir.length === 0) {
+      continue;
+    }
+    const thumb = item.thumb ?? '';
+    if (thumb.startsWith('/')) {
+      try {
+        if (fs.accessSync(thumb)) {
+          continue;
+        }
+      } catch (_error) {
+      }
+    }
+    candidates++;
+    const local = ensureLocalThumbnail(context, dir, item.title);
+    if (local.length > 0 && ehDownloadStore.setThumb(item.gid, local)) {
+      repaired++;
+    }
+  }
+  console.info('[CoverRepair] done candidates=' + candidates.toString() + ' repaired=' + repaired.toString());
+  if (repaired > 0) {
+    ehDownloadStore.save(context).catch(() => {
+    });
+  }
+  return repaired;
+}
+
 export function ensureLocalThumbnail(context: common.UIAbilityContext, directory: string, key: string): string {
   const images = listImageNames(directory);
   if (images.length <= 0) {
@@ -275,6 +352,125 @@ export function ensureLocalThumbnail(context: common.UIAbilityContext, directory
     }
   }
   return target;
+}
+
+// F-138：图册目录内置元数据文件（用户方案）——确认 OK 的云端数据落到
+// 图册目录里的 gallery.meta.json，换机拷贝目录自带数据，详情拉取失败时
+// 列表/详情也可以优先读本地文件，元数据不再随网络失败丢失。
+const GALLERY_META_FILENAME = 'gallery.meta.json';
+
+export interface GalleryMetaFile {
+  gid: number;
+  token: string;
+  title: string;
+  titleJpn: string;
+  posted: string;
+  uploader: string;
+  rating: number;
+  category: number;
+  simpleLanguage: string;
+  pages: number;
+  // F-138（用户定稿）：有价值的只有语言/页数/作者/标签——标签分组整体存入，
+  // 换机后转本地图册也能看到完整标签信息。
+  tagGroups: GalleryTagGroup[];
+  savedAt: number;
+}
+
+export function writeGalleryMetaFile(directory: string, item: DownloadInfo): void {
+  if (item.gid <= 0 || item.title.length === 0) {
+    return;
+  }
+  try {
+    const tags = galleryDetailTags(item);
+    const meta: GalleryMetaFile = {
+      gid: item.gid,
+      token: item.token,
+      title: item.title,
+      titleJpn: item.titleJpn ?? '',
+      posted: item.posted ?? '',
+      uploader: item.uploader ?? '',
+      rating: item.rating,
+      category: item.category,
+      simpleLanguage: item.simpleLanguage ?? '',
+      pages: item.total > 0 ? item.total : item.pages,
+      tagGroups: cloneGalleryTagGroups(tags) ?? [],
+      savedAt: Date.now()
+    };
+    const path = joinPath(directory, GALLERY_META_FILENAME);
+    const file = fs.openSync(path, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.READ_WRITE);
+    try {
+      fs.writeSync(file.fd, JSON.stringify(meta));
+    } finally {
+      fs.closeSync(file.fd);
+    }
+  } catch (_error) {
+    // 写失败不阻断对账（目录只读等场景）。
+  }
+}
+
+export function readGalleryMetaFile(directory: string): GalleryMetaFile | null {
+  try {
+    const path = joinPath(directory, GALLERY_META_FILENAME);
+    const stat = fs.statSync(path);
+    if (stat.size <= 2 || stat.size > 65536) {
+      return null;
+    }
+    const file = fs.openSync(path, fs.OpenMode.READ_ONLY);
+    let text = '';
+    try {
+      const buf = new ArrayBuffer(stat.size);
+      fs.readSync(file.fd, buf, { offset: 0, length: stat.size });
+      const decoder = util.TextDecoder.create('utf-8');
+      text = decoder.decodeToString(new Uint8Array(buf));
+    } finally {
+      fs.closeSync(file.fd);
+    }
+    const parsed = JSON.parse(text) as GalleryMetaFile;
+    if (parsed === null || typeof parsed.gid !== 'number' || parsed.gid <= 0) {
+      return null;
+    }
+    return parsed;
+  } catch (_error) {
+    return null;
+  }
+}
+
+// 标题语言标记解析（F-138）：[Chinese]/[中文]/[汉化] → ZH，其余常见标记同表。
+export function languageFromTitle(title: string): string {
+  const t = title.toLowerCase();
+  if (/[\u4e00-\u9fff]/.test(t) && (t.indexOf('[chinese]') >= 0 || t.indexOf('中文') >= 0 ||
+    t.indexOf('汉化') >= 0 || t.indexOf('漢化') >= 0 || t.indexOf('韩漫') >= 0)) {
+    return 'ZH';
+  }
+  if (t.indexOf('[chinese]') >= 0 || t.indexOf('中文') >= 0 || t.indexOf('汉化') >= 0 ||
+    t.indexOf('漢化') >= 0 || t.indexOf('韩漫') >= 0 || t.indexOf('個人漢化') >= 0 ||
+    t.indexOf('个人汉化') >= 0 || t.indexOf('汉化组') >= 0 || t.indexOf('漢化組') >= 0) {
+    return 'ZH';
+  }
+  if (t.indexOf('[korean]') >= 0 || t.indexOf('한국') >= 0) {
+    return 'KO';
+  }
+  if (t.indexOf('[japanese]') >= 0 || t.indexOf('日本語') >= 0 || t.indexOf('日本语') >= 0) {
+    return 'JA';
+  }
+  if (t.indexOf('[spanish]') >= 0) {
+    return 'ES';
+  }
+  if (t.indexOf('[russian]') >= 0) {
+    return 'RU';
+  }
+  if (t.indexOf('[english]') >= 0) {
+    return 'EN';
+  }
+  return '';
+}
+
+// mtime → EH 发布时间样式（'2023-08-05 08:03'）。
+export function formatPostedTime(timeMs: number): string {
+  const d = new Date(timeMs);
+  const p = (n: number): string => (n < 10 ? '0' + n.toString() : n.toString());
+  return d.getFullYear().toString() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) +
+    ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
 }
 
 // 目录内最早修改文件的 mtime：跨机拷贝的目录 mtime 全等于拷贝时刻，
@@ -331,19 +527,23 @@ function extensionOf(fileName: string): string {
   return match === null ? '.jpg' : '.' + match[1].toLowerCase();
 }
 
-function collectGalleryDirectories(rootUri: string): LocalGalleryDirectory[] {
+async function collectGalleryDirectories(rootUri: string): Promise<LocalGalleryDirectory[]> {
   const result: LocalGalleryDirectory[] = [];
   if (!isDirectoryPath(rootUri)) {
     return result;
   }
-  appendChildGalleries(rootUri, 0, result);
+  await appendChildGalleries(rootUri, 0, result);
   if (result.length <= 0 && listImageNames(rootUri).length > 0) {
     result.push({ path: rootUri, name: pathBaseName(rootUri) });
   }
   return result;
 }
 
-function appendChildGalleries(directory: string, depth: number, result: LocalGalleryDirectory[]): void {
+// 目录枚举本身就是同步 IO 密集操作（每条目 statSync + listFileSync）。外部存储
+// FUSE 冷缓存（应用重启后首次扫描）时整棵树枚举一次可达数十秒——它发生在
+// 主循环的「每 5 目录让出」之前，会把主线程卡到看门狗 appfreeze（F-131：
+// 点扫描后报错闪退的根因）。枚举阶段每 10 个条目让出一次主线程。
+async function appendChildGalleries(directory: string, depth: number, result: LocalGalleryDirectory[]): Promise<void> {
   if (depth > MAX_SCAN_DEPTH || result.length >= MAX_SCAN_DIRECTORIES) {
     return;
   }
@@ -354,6 +554,7 @@ function appendChildGalleries(directory: string, depth: number, result: LocalGal
     return;
   }
   names.sort();
+  let yieldCounter = 0;
   for (let i = 0; i < names.length; i++) {
     const name = names[i];
     if (name.startsWith('.')) {
@@ -367,13 +568,21 @@ function appendChildGalleries(directory: string, depth: number, result: LocalGal
       result.push({ path: child, name: name });
       continue;
     }
-    appendChildGalleries(child, depth + 1, result);
+    await appendChildGalleries(child, depth + 1, result);
+    yieldCounter++;
+    // F-134：枚举阶段从 10 收紧到 5——弹窗出现后动画不能停在第一帧。
+    if (yieldCounter >= 5) {
+      yieldCounter = 0;
+      await new Promise<void>((resolve: () => void) => {
+        setTimeout(resolve, 0);
+      });
+    }
   }
 }
 
 // 与阅读器取页共用 EhDownloadFileStore.galleryImageNames 的筛选规则：
 // 目录里的 thumb.webp 是客户端封面，不算正文页。两边各写一套就一定会数出两个结果。
-function listImageNames(directory: string): string[] {
+export function listImageNames(directory: string): string[] {
   try {
     const images = galleryImageNames(fs.listFileSync(directory));
     images.sort((left: string, right: string) => left.localeCompare(right, undefined, { numeric: true }));
@@ -463,10 +672,13 @@ export async function reconcileDownloadRecords(context: common.UIAbilityContext,
   if (root.length === 0) {
     return report;
   }
+  invalidateDownloadRootIndex();
   await ehDownloadStore.load(context);
-  const directories = collectGalleryDirectories(root);
+  const directories = await collectGalleryDirectories(root);
+  logScan('reconcile root=' + root + ' directories=' + directories.length.toString());
   const gidMap = new Map<number, LocalGalleryDirectory>();
   const titleMap = new Map<string, LocalGalleryDirectory>();
+  let mapYieldCounter = 0;
   for (let i = 0; i < directories.length; i++) {
     const dir = directories[i];
     if (listImageNames(dir.path).length <= 0) {
@@ -480,8 +692,24 @@ export async function reconcileDownloadRecords(context: common.UIAbilityContext,
     if (identity.length > 0 && !titleMap.has(identity)) {
       titleMap.set(identity, dir);
     }
+    // 与 F-131 同源：索引构建循环每目录一次 listFileSync，大库冷缓存同样能
+    // 卡死主线程，让出节奏与主循环一致。
+    mapYieldCounter++;
+    if (mapYieldCounter >= 10) {
+      mapYieldCounter = 0;
+      await new Promise<void>((resolve: () => void) => {
+        setTimeout(resolve, 0);
+      });
+    }
   }
   const snapshot = ehDownloadStore.getItems().slice();
+  // F-149：云端优先——token 记录先处理并认领目录，本地重复记录让位清除，
+  // 杜绝「清云端保本地」的反向清理。
+  snapshot.sort((a: DownloadInfo, b: DownloadInfo) => (b.token.length - a.token.length));
+  const claimedDirs = new Set<string>();
+  // F-221：对账会删记录，过去只在 console 里留一句、且有一处连 gid 都不带；
+  // 这里收集被删条目，结束时写一条带 tag 的日志（可落盘、hdc 可抓）。
+  const removedNotes: string[] = [];
   // 同扫描：每 5 条让出主线程，避免大库对账期间 UI 冻结（F-118）。
   let yieldCounter = 0;
   for (let i = 0; i < snapshot.length; i++) {
@@ -497,6 +725,30 @@ export async function reconcileDownloadRecords(context: common.UIAbilityContext,
       });
     }
     if (item.archiveUri.length > 0 && listImageNames(item.archiveUri).length > 0) {
+      // F-174：目录在但 finished 与目录图片数不符（历史 bug 残留「已下载 3 张」
+      // 而目录里 207 张）——以目录为准校准，total 不动（云端页数由 gdata 管）。
+      const dirImageCount = listImageNames(item.archiveUri).length;
+      logScan('  -> dir ok: gid=' + item.gid.toString() + ' dir=' + item.archiveUri +
+        ' images=' + dirImageCount.toString());
+      if (dirImageCount > 0 && item.finished !== dirImageCount) {
+        ehDownloadStore.calibrateFinishedCount(item.gid, dirImageCount);
+        item.finished = dirImageCount;
+        logScan('  -> finished calibrated: gid=' + item.gid.toString() + ' finished=' +
+          item.finished.toString() + ' dir=' + dirImageCount.toString());
+      }
+      // F-149：目录已被云端记录认领时，本地记录让位（保留云端）。
+      if (claimedDirs.has(item.archiveUri)) {
+        if (item.token.length === 0) {
+          ehDownloadStore.removeGallery(item.gid);
+          removedNotes.push(item.gid.toString() + '(dup-dir)');
+          logScan('  -> removed local duplicate (cloud record owns dir) gid=' + item.gid.toString());
+          report.fixed++;
+        } else {
+          report.ok++;
+        }
+        continue;
+      }
+      claimedDirs.add(item.archiveUri);
       // 目录有效但封面还是云端 URL（此前只绑目录没换封面的合并残留）：
       // 换成本地生成的封面，列表缩略图不再依赖网络。
       const currentThumb = item.thumb ?? '';
@@ -512,6 +764,45 @@ export async function reconcileDownloadRecords(context: common.UIAbilityContext,
       if (recoveredTime > 0) {
         ehDownloadStore.setTime(item.gid, recoveredTime);
       }
+      // F-138：本地/迁移记录补语言与发布日期——优先读图册目录内的
+      // gallery.meta.json（随目录走、换机不丢），缺的再从标题标记/文件
+      // mtime 推算；元数据齐全时回写 meta 文件固化已确认的数据。
+      let postedBackfill = '';
+      let languageBackfill = '';
+      const metaFile = readGalleryMetaFile(item.archiveUri);
+      if (metaFile !== null) {
+        if (metaFile.posted !== undefined && metaFile.posted.length > 0 &&
+          (item.posted === undefined || item.posted.length === 0)) {
+          postedBackfill = metaFile.posted;
+        }
+        if (metaFile.simpleLanguage !== undefined && metaFile.simpleLanguage.length > 0 &&
+          (item.simpleLanguage === undefined || item.simpleLanguage.length === 0)) {
+          languageBackfill = metaFile.simpleLanguage;
+        }
+        // TODO(F-138b)：meta 文件带回的云端身份（token）暂不自动绑定，
+        // 换机后仍走重新匹配确认，避免旧数据误绑。
+      }
+      if (languageBackfill.length === 0 &&
+        (item.simpleLanguage === undefined || item.simpleLanguage.length === 0)) {
+        languageBackfill = languageFromTitle(item.title);
+      }
+      if (postedBackfill.length === 0 &&
+        (item.posted === undefined || item.posted.length === 0) && recoveredTime > 0) {
+        postedBackfill = formatPostedTime(recoveredTime);
+      }
+      if (languageBackfill.length > 0) {
+        ehDownloadStore.setSimpleLanguage(item.gid, languageBackfill);
+        item.simpleLanguage = languageBackfill;
+      }
+      if (postedBackfill.length > 0) {
+        ehDownloadStore.setPosted(item.gid, postedBackfill);
+        item.posted = postedBackfill;
+      }
+      if (metaFile !== null && metaFile.tagGroups !== undefined && metaFile.tagGroups.length > 0) {
+        ehDownloadStore.setDetailTags(item.gid, metaFile.tagGroups);
+      }
+      // 回写 meta 文件：把当前已确认的元数据固化进图册目录。
+      writeGalleryMetaFile(item.archiveUri, item);
       // 云端已确认删除（GONE）且本地目录有效：清掉失效云端身份转纯本地，
       // 详情页改走本地面板，底部预览和阅读不再挂在失效的云端请求上。
       if (item.token.length > 0 && item.cloudState === 'gone') {
@@ -521,7 +812,7 @@ export async function reconcileDownloadRecords(context: common.UIAbilityContext,
       report.ok++;
       continue;
     }
-    logScan('reconcile broken: gid=' + item.gid.toString() + ' token=' + item.token +
+    logScan('reconcile broken: gid=' + item.gid.toString() + ' token=' + maskLocalToken(item.token) +
       ' title=' + item.title + ' archive=' + item.archiveUri);
     let target: LocalGalleryDirectory | null = null;
     if (item.gid > 0 && gidMap.has(item.gid)) {
@@ -530,14 +821,44 @@ export async function reconcileDownloadRecords(context: common.UIAbilityContext,
     if (target === null) {
       const identity = normalizeGalleryIdentity(item.title);
       if (identity.length > 0 && titleMap.has(identity)) {
-        target = titleMap.get(identity) ?? null;
+        const candidate = titleMap.get(identity) ?? null;
+        // F-173：页数防撞车——同作品不同版本（中文版/其他语种）标题归一化后
+        // 相同，目录页数与记录页数差异过大说明不是同一本，宁可保持缺失等
+        // 云端匹配确认，也不能把几十页的记录绑到几页的目录上。
+        if (candidate !== null) {
+          const dirPages = listImageNames(candidate.path).length;
+          const recordTotal = item.total > 0 ? item.total : item.pages;
+          // F-173 修正：拒绝方向只针对「目录页数远小于记录页数」（几十页记录
+          // 绑到几页目录的原 bug）。目录页数 >= 记录页数时放行——记录页数可能
+          // 已被历史 bug 改小，目录才是真实本地数据，绑定后页数由 gdata 纠正。
+          if (recordTotal <= 0 || dirPages <= 0 || dirPages >= recordTotal ||
+            Math.abs(dirPages - recordTotal) <= Math.ceil(recordTotal * 0.2)) {
+            target = candidate;
+          } else {
+            logScan('  -> title match rejected by page count: record=' + recordTotal.toString() +
+              ' dir=' + dirPages.toString() + ' title=' + item.title);
+          }
+        }
       }
     }
     if (target === null) {
-      // 目录都找不到：云端身份即使有效也没有本地内容，详情只剩 Not found。
-      // 云端还活着的以后可以重新导入，这里清掉死壳。
+      // F-149：云端记录（有 token）永不自动删除——目录缺失只标记，等用户处理。
+      if (item.token.length > 0) {
+        // F-174：archiveUri 残留指向已不存在的目录（跨机迁移/目录被清理）——
+        // 清掉绑定，显示层按事实回归「等待中 0/Y」，不再显示半截进度。
+        if (item.archiveUri.length > 0) {
+          ehDownloadStore.clearArchiveUri(item.gid);
+          logScan('  -> cleared dead archiveUri gid=' + item.gid.toString() + ' archive=' + item.archiveUri);
+        }
+        logScan('  -> cloud dead-shell kept (no matching directory) gid=' + item.gid.toString());
+        report.ok++;
+        continue;
+      }
+      // 目录都找不到：本地死壳清掉。
       ehDownloadStore.removeGallery(item.gid);
-      logScan('  -> removed (no matching directory)');
+      removedNotes.push(item.gid.toString() + '(no-dir)');
+      logScan('  -> removed (no matching directory) gid=' + item.gid.toString() +
+        ' finished=' + item.finished.toString() + '/' + item.total.toString() + ' title=' + item.title);
       report.removed++;
       continue;
     }
@@ -545,14 +866,30 @@ export async function reconcileDownloadRecords(context: common.UIAbilityContext,
     const realGid = galleryIdFromName(target.name);
     const thumb = ensureLocalThumbnail(context, target.path, item.title);
     const size = ehDownloadFileStore.directorySizeByPath(target.path);
+    // F-149：目录被云端记录认领时本地记录让位。
+    if (claimedDirs.has(target.path) && item.token.length === 0) {
+      ehDownloadStore.removeGallery(item.gid);
+      removedNotes.push(item.gid.toString() + '(dup-dir)');
+      logScan('  -> removed local duplicate (cloud record owns dir) gid=' + item.gid.toString());
+      report.fixed++;
+      continue;
+    }
     if (realGid > 0 && realGid === item.gid) {
       ehDownloadStore.rebindMissingDirectory(item.gid, target.path, images, thumb);
+      claimedDirs.add(target.path);
       logScan('  -> rebound gid=' + item.gid.toString() + ' dir=' + target.name);
+    } else if (item.token.length > 0) {
+      // F-149：云端记录只重绑目录，保留真 gid 与 token，绝不转纯本地。
+      ehDownloadStore.rebindMissingDirectory(item.gid, target.path, images, thumb);
+      claimedDirs.add(target.path);
+      logScan('  -> cloud record rebound (identity kept) gid=' + item.gid.toString() + ' dir=' + target.name);
     } else {
       // 记录 gid 与目录 gid 不一致（DP 旧值）：删旧记录，按目录真实 gid 重登。
       ehDownloadStore.removeGallery(item.gid);
+      removedNotes.push(item.gid.toString() + '(gid-mismatch->' + realGid.toString() + ')');
       if (realGid <= 0 || !ehDownloadStore.contains(realGid)) {
         ehDownloadStore.addLocalGallery(item.title, target.path, thumb, images, size, 0);
+        claimedDirs.add(target.path);
         logScan('  -> re-registered gid=' + realGid.toString() + ' dir=' + target.name);
       } else {
         logScan('  -> dropped stale record, real gid=' + realGid.toString() + ' already registered');
@@ -560,7 +897,13 @@ export async function reconcileDownloadRecords(context: common.UIAbilityContext,
     }
     report.fixed++;
   }
+  // F-221：对账结论必须落下一条能检索的痕迹——删了几条、删的是谁、为什么。
+  // 过去只有 console 一行「removed (no matching directory)」，连 gid 都没有。
+  appLog.warn(context, 'ImportReconcile', 'done ok=' + report.ok.toString() + ' fixed=' +
+    report.fixed.toString() + ' removed=' + report.removed.toString() + ' records=' +
+    snapshot.length.toString() + ' removedGids=[' + removedNotes.join(',') + ']');
   await ehDownloadStore.save(context);
+  invalidateDownloadRootIndex();
   return report;
 }
 

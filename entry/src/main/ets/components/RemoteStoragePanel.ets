@@ -106,6 +106,12 @@ export struct RemoteStoragePanel {
     if (context === undefined) {
       return 'Remote storage save failed';
     }
+    // 缺协议的地址会被旧逻辑自动补成 http://，Basic 认证随之走明文；
+    // 现在直接拒绝并给出具体原因，避免用户误以为只是格式问题。
+    const trimmedUrl = profile.url.trim();
+    if (trimmedUrl.length > 0 && !/^https?:\/\//i.test(trimmedUrl)) {
+      return 'Enter a full server URL starting with https:// or http://';
+    }
     let saved: RemoteStorageProfile | null = null;
     try {
       saved = await remoteStorageProfileStore.upsert(context, profile);
@@ -663,15 +669,31 @@ struct RemoteStorageEditorOverlay {
               })
 
             this.fieldLabel('Server URL')
-            TextInput({ text: this.draftUrl, placeholder: 'http://dav.example.com/remote.php/dav/files/user' })
+            TextInput({ text: this.draftUrl, placeholder: 'https://dav.example.com/remote.php/dav/files/user' })
               .height(44)
               .fontSize(14)
               .fontColor(themePrimaryText())
               .backgroundColor(themeFieldBackground())
               .borderRadius(uiRadius(uiSearchFieldHeight() / 2))
               .onChange((value: string) => {
+                // 只记原始输入：逐字符输入的中间态（如 https://host:5）一旦触发端口
+                // 剥离会把正在输入的地址弄坏，所以同步放到失焦时做。
                 this.draftUrl = value;
               })
+              .onBlur(() => {
+                // 失焦时把地址里的显式端口同步进端口框，避免端口框旧值在保存时
+                // 反向覆盖地址里的显式端口。
+                const urlPort = remoteStoragePortFromUrl(this.draftUrl);
+                if (urlPort.length > 0) {
+                  this.draftPort = urlPort;
+                  this.draftUrl = remoteStorageUrlWithoutPort(this.draftUrl);
+                }
+              })
+            Text(uiText('Server URL must start with https:// or http://'))
+              .fontSize(11)
+              .fontColor(themeSecondaryText())
+              .width('100%')
+              .margin({ top: -6 })
 
             this.fieldLabel('Port')
             TextInput({ text: this.draftPort, placeholder: uiText('Optional, 5005 for HTTP, 5006 for HTTPS') })
@@ -826,7 +848,7 @@ function emptyRemoteStorageProfile(): RemoteStorageProfile {
     name: '',
     kind: REMOTE_STORAGE_KIND_WEBDAV,
     url: '',
-    port: '5005',
+    port: '',
     username: '',
     password: '',
     basePath: 'ehviewer',

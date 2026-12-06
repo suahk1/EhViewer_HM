@@ -2,6 +2,7 @@ import { common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { fileIo as fs, picker } from '@kit.CoreFileKit';
 import { http } from '@kit.NetworkKit';
+import { acquireHttpRequest, retireHttpRequest } from './HttpRequestLifecycle';
 import { getAbilityContext } from '../shared/AppRuntime';
 
 // 应用内下载 hap 到用户选择的目录（默认「下载」），不尝试安装：
@@ -34,7 +35,7 @@ export async function saveUpdateHap(url: string,
   const fileName = pickFileName(url);
   let request: http.HttpRequest | null = null;
   try {
-    request = http.createHttp();
+    request = acquireHttpRequest();
     const response = await request.request(url, {
       method: http.RequestMethod.GET,
       connectTimeout: 20000,
@@ -68,7 +69,8 @@ export async function saveUpdateHap(url: string,
     return result;
   } finally {
     if (request !== null) {
-      request.destroy();
+      // 统一延迟销毁，避免与 native 网络线程收尾抢同一个句柄。
+      retireHttpRequest(request);
     }
   }
 }

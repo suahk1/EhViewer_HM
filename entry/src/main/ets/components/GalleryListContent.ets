@@ -104,6 +104,7 @@ import {
 import { APP_DOCK_FAB_RESERVE, appDockBottomInset } from './FloatingDock';
 import { BOTTOM_AVOID_HEIGHT_KEY } from '../shared/AppRuntime';
 import { reportAppChromeHidden, reportAppOverlayHidden, resetAppChromeHidden } from '../services/AppChromeSignal';
+import { ehBrowsePositionStore } from '../services/EhBrowsePositionStore';
 import {
   FavoriteCategoryDrawer,
   DefaultFavoriteSlotDialog,
@@ -239,6 +240,8 @@ export struct GalleryListContent {
   };
   shouldHandleLocalBack: () => boolean = () => true;
   initialScrollOffset: number = 0;
+  // 持久化浏览位置的存储键（F-135）：由宿主传场景 key，空串表示不持久化。
+  positionKey: string = '';
   onScrollUpdate: (offset: number) => void = () => {
   };
   @State contentWidth: number = 0;
@@ -941,6 +944,10 @@ export struct GalleryListContent {
   private rememberListOffset(yOffset: number): void {
     if (this.refreshing) {
       return;
+    }
+    // 同步写持久化（F-135）：应用后台被杀重启后主页/收藏也能回到原位置。
+    if (this.positionKey.length > 0) {
+      ehBrowsePositionStore.updateRoutePosition(this.positionKey, '', 0, yOffset);
     }
     this.onScrollUpdate(yOffset);
   }
@@ -1701,12 +1708,39 @@ export struct GalleryListContent {
 
   private restoreInitialListOffset(): void {
     this.syncContentWidthFromWindow();
-    if (!this.restoredScroll && this.initialScrollOffset > 0) {
-      this.restoredScroll = true;
-      setTimeout(() => {
-        this.listScroller.scrollTo({ xOffset: 0, yOffset: this.initialScrollOffset });
-      }, 80);
+    if (this.restoredScroll) {
+      return;
     }
+    // 内存缓存优先（同会话切页/详情返回路径），未命中再读持久化（F-135：
+    // 应用重启后主页/收藏回顶部的修复）。
+    if (this.initialScrollOffset > 0) {
+      this.restoredScroll = true;
+      const memoryOffset = this.initialScrollOffset;
+      setTimeout(() => {
+        this.listScroller.scrollTo({ xOffset: 0, yOffset: memoryOffset });
+      }, 80);
+      return;
+    }
+    if (this.positionKey.length === 0) {
+      return;
+    }
+    const context = getAbilityContext();
+    if (context === undefined) {
+      return;
+    }
+    const positionKey = this.positionKey;
+    ehBrowsePositionStore.ensureLoaded(context).then(() => {
+      if (this.restoredScroll) {
+        return;
+      }
+      const offset = ehBrowsePositionStore.getRoutePosition(positionKey).offset;
+      if (offset > 0) {
+        this.restoredScroll = true;
+        setTimeout(() => {
+          this.listScroller.scrollTo({ xOffset: 0, yOffset: offset });
+        }, 80);
+      }
+    }).catch(() => {});
   }
 
   private handleGalleryListDidScroll(): void {

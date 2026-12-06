@@ -2,7 +2,7 @@ import { uniformTypeDescriptor as utd } from '@kit.ArkData';
 import { image } from '@kit.ImageKit';
 import { systemShare } from '@kit.ShareKit';
 import { ALL_CATEGORY, GalleryCategory, GalleryDetail, GalleryInfo, GalleryRoute, GallerySite } from '../model/GalleryModels';
-import { reportAppOverlayHidden } from '../services/AppChromeSignal';
+import { reportAppOverlayHidden, resetAppChromeHidden } from '../services/AppChromeSignal';
 import { SearchBookmarkInfo, ehBookmarkStore } from '../services/EhBookmarkStore';
 import { ehCookieStore } from '../services/EhCookieStore';
 import {
@@ -18,10 +18,14 @@ import { DownloadLabel, ehDownloadStore } from '../services/EhDownloadStore';
 import {
   appSettingsStore,
 } from '../services/AppSettingsStore';
+import { gallerySimpleLanguage } from '../shared/AppRuntime';
+import { i18n } from '@kit.LocalizationKit';
 import { ehTagTranslationStore } from '../services/EhTagTranslationStore';
 import { AsyncRequestGate } from '../services/HttpRequestLifecycle';
-import { gallerySiteCandidates } from '../services/EhUrl';
+import { favoriteSiteCandidates } from '../services/EhUrl';
+import { appLog } from '../services/AppLogService';
 import { createGalleryDetailLinkFromUrl, DetailSearchRequest } from '../services/GalleryDetailSupport';
+import { writeGalleryMetaFile } from '../services/LocalFolderImportService';
 import { CoverSearchSource } from '../model/GalleryModels';
 import { prepareCoverSearchImage } from '../services/CoverSearchSupport';
 import {
@@ -51,6 +55,8 @@ import {
 import { readerSessionStore, createReaderSessionState } from '../services/ReaderSessionStore';
 import {
   LANGUAGE_REVISION_KEY,
+  LIST_SCROLL_COMMAND_KEY,
+  LIST_SCROLL_COMMAND_REVISION_KEY,
   createEmptyPage,
   createDetailFromGallery,
   PENDING_DETAIL_RESTORE_REVISION_KEY,
@@ -151,6 +157,8 @@ import {
   GalleryCardActionOverlay,
 } from './GalleryOverlayComponents';
 
+import { galleryListSnapshotStore, snapshotToGallery } from '../services/GalleryListSnapshotStore';
+
 import {
   SearchResultDraft,
   NestedSearchFrame,
@@ -199,6 +207,8 @@ let recentFavoriteCat: number = FavListUrlBuilder.FAV_CAT_ALL;
 const FIRST_PAGE_RETRY_DELAYS_MS: number[] = [1000, 2500, 5000, 8000];
 // 首屏总时限：退避重试叠加后可能超过一分钟，必须给用户一个确定的结束点。
 const FIRST_PAGE_DEADLINE_MS: number = 25000;
+// dock 连点刷新合并窗：e-hentai 有频率限制，连点不能变成连发请求。
+const DOCK_RESELECT_GUARD_MS: number = 1500;
 
 @Component
 export struct GalleryListScene {
@@ -351,6 +361,9 @@ export struct GalleryListScene {
   @StorageProp(ROUTE_RESET_REVISION_KEY) @Watch('onRouteResetRevision') routeResetRevision: number = 0;
   @StorageProp(SPLIT_PANE_RATIO_REVISION_KEY) @Watch('onSplitPaneRatioRevisionChange') splitPaneRatioRevision: number = 0;
   @StorageProp(FILTER_RULE_REVISION_KEY) @Watch('onFilterRulesRevisionChanged') filterRulesRevision: number = 0;
+  // dock 点当前 tab：停在详情/弹层时退回列表，停在列表根部时刷新第一页并回顶。
+  @StorageProp(LIST_SCROLL_COMMAND_REVISION_KEY) @Watch('onDockReselect') listScrollCommandRevision: number = 0;
+  private dockRefreshGuardUntil: number = 0;
   private listScrollOffset: number = 0;
   private detailScrollOffset: number = 0;
   private searchOriginShowDetail: boolean = false;
@@ -398,6 +411,43 @@ export struct GalleryListScene {
       (this.sourceRoute === GalleryRoute.Favorites ? this.favoriteCat.toString() : 'na');
   }
 
+  // F-194：从磁盘快照恢复列表（冷启动路径）。只恢复渲染必需的状态，
+  // 并把 hasFirstRefresh 置真——不自动联网，用户下拉/点刷新才请求。
+  private listSnapshotSavedAt: number = 0;
+
+  private restoreListSnapshot(): boolean {
+    if (this.isSearchResultScene) {
+      return false;
+    }
+    // F-194 修正：收藏页不参与快照。收藏列表依赖站点与会话，快照里的 requestUrl
+    // 一旦跨站点复用，刷新就打到 exhentai 拿到 0 字节空页（实测「收藏打不开」）。
+    if (this.sourceRoute === GalleryRoute.Favorites) {
+      return false;
+    }
+    const snapshot = galleryListSnapshotStore.get(this.cacheKey());
+    if (snapshot === undefined || snapshot.galleries.length === 0) {
+      // 键是「路由|过滤位」拼出来的，设置位变化会取不到；退一步按路由前缀找一份。
+      return false;
+    }
+    const restored: GalleryInfo[] = [];
+    for (let i = 0; i < snapshot.galleries.length; i++) {
+      restored.push(snapshotToGallery(snapshot.galleries[i]));
+    }
+    this.galleries = restored;
+    this.keyword = snapshot.keyword.length > 0 ? snapshot.keyword :
+      (this.initialKeyword.length > 0 ? this.initialKeyword : defaultKeywordForRoute(this.sourceRoute));
+    this.requestUrl = snapshot.requestUrl;
+    this.resultCount = snapshot.resultCount;
+    this.pageIndex = snapshot.pageIndex;
+    this.totalPages = snapshot.totalPages;
+    this.listScrollOffset = snapshot.scrollOffset;
+    this.appendExhausted = false;
+    this.listSnapshotSavedAt = snapshot.savedAt;
+    console.info('[ListSnapshot] restored route=' + this.sourceRoute.toString() +
+      ' items=' + restored.length.toString());
+    return true;
+  }
+
   private restoreListCache(): boolean {
     if (this.isSearchResultScene) {
       return false;
@@ -415,7 +465,13 @@ export struct GalleryListScene {
       });
     }
     if (cache === undefined) {
-      return false;
+      // F-194：内存没有（冷启动）时用磁盘快照顶上——用户要求重启后先看到上次内容，
+      // 联网刷新只由用户手动触发。
+      if (!this.restoreListSnapshot()) {
+        return false;
+      }
+      this.hasFirstRefresh = true;
+      return true;
     }
     this.keyword = cache.keyword;
     this.statusText = cache.statusText;
@@ -482,6 +538,11 @@ export struct GalleryListScene {
   }
 
   private saveListCache(): void {
+    // F-194：把当前列表落一份紧凑快照（单文件、每路由限 120 条），供下次冷启动秒出。
+    if (!this.isSearchResultScene && this.sourceRoute !== GalleryRoute.Favorites) {
+      galleryListSnapshotStore.saveFromItems(this.cacheKey(), this.keyword, this.requestUrl,
+        this.resultCount, this.pageIndex, this.totalPages, this.listScrollOffset, this.galleries);
+    }
     galleryListSceneCache.set(this.cacheKey(), {
       keyword: this.keyword,
       statusText: this.statusText,
@@ -767,6 +828,41 @@ export struct GalleryListScene {
     this.resetToTopLevel();
   }
 
+  // 详情、阅读器、搜索层、卡片操作、各类弹层都算子层：点当前 tab 先退回列表。
+  private hasSubLevelOpen(): boolean {
+    return this.showDetail || this.showReader || this.showSearchResultScene || this.cardActionVisible ||
+      this.showBookmarkManager || this.addBookmarkDialogVisible || this.downloadLabelDialogVisible ||
+      this.localSearchBarVisible || this.fabExpanded;
+  }
+
+  private onDockReselect(): void {
+    const command = AppStorage.get<string>(LIST_SCROLL_COMMAND_KEY) ?? '';
+    if (command !== 'reselect') {
+      return;
+    }
+    // 嵌套在排行榜/搜索层里的列表不处理，层次由宿主场景统一判定，避免多打一次请求。
+    if (this.isSearchResultScene) {
+      return;
+    }
+    // 第一下：从详情/弹层退回列表，列表原位置不动（滚动状态本来就还在）。
+    if (this.hasSubLevelOpen()) {
+      this.resetToTopLevel();
+      return;
+    }
+    // 第二下：列表根部再点才刷新，1.5 秒内合并，避免连点打满请求配额。
+    const now = Date.now();
+    if (now < this.dockRefreshGuardUntil) {
+      return;
+    }
+    this.dockRefreshGuardUntil = now + DOCK_RESELECT_GUARD_MS;
+    if (this.useLocalProvider && !this.searchSubmitted) {
+      this.applySearch();
+      return;
+    }
+    // loadListPage(0) 走 beginListReplacement → scrollResetVersion++，列表随之回顶。
+    this.loadListPage(0, this.galleries.length > 0);
+  }
+
   private handleSystemBack(): boolean {
     if (this.addBookmarkDialogVisible) {
       this.addBookmarkDialogVisible = false;
@@ -884,7 +980,10 @@ export struct GalleryListScene {
       // 收藏页展示的是「当前收藏状态」，缓存里的列表可能已经被刚才的收藏/取消收藏改动，
       // 直接返回会让用户以为没收藏上（实测：收藏后切回收藏页看不到，要手动下拉才出现）。
       // 这里静默重拉第一页，preserveExisting 保证不清空已有列表、不闪白。
-      if (this.sourceRoute === GalleryRoute.Favorites && !this.isSearchResultScene) {
+      // F-194（用户要求）：列表按快照先显示，联网只在用户手动刷新时发生。
+      // 收藏页原先每次挂载都静默重拉第一页，这里改成「快照超过 10 分钟」才拉。
+      const stale = this.listSnapshotSavedAt > 0 && (Date.now() - this.listSnapshotSavedAt) > 600000;
+      if (this.sourceRoute === GalleryRoute.Favorites && !this.isSearchResultScene && stale) {
         this.loadListPage(0, true);
       }
       return;
@@ -1288,8 +1387,21 @@ export struct GalleryListScene {
 
   private async loadRoutePageWithFallback(pageIndex: number): Promise<GalleryListLoadResult> {
     const primarySite = effectiveListSite(this.sourceRoute);
-    const candidates = this.sourceRoute === GalleryRoute.Favorites ? gallerySiteCandidates(primarySite) :
+    const candidates = this.sourceRoute === GalleryRoute.Favorites ? favoriteSiteCandidates(primarySite) :
       [primarySite];
+    if (this.sourceRoute === GalleryRoute.Favorites) {
+      // F-229：收藏失败时必须能看出「候选里有没有表站」「cookie 是否就绪」，
+      // 否则只能看到界面上一句加载失败，无法判断是没发请求还是两站都挂。
+      const siteNames: string[] = [];
+      for (let s = 0; s < candidates.length; s++) {
+        siteNames.push(candidates[s] === GallerySite.Ex ? 'Ex' : 'E');
+      }
+      appLog.warn(getAbilityContext(), 'Favorites', 'primary=' +
+        (primarySite === GallerySite.Ex ? 'Ex' : 'E') + ' candidates=[' + siteNames.join(',') +
+        '] cookies=' + (ehCookieStore.hasCookies() ? 'yes' : 'no') + ' igneous=' +
+        (ehCookieStore.getCookieDebugSummaryForUrl(EhUrl.getFavoritesUrl(GallerySite.E)).hasIgneous ?
+          'yes' : 'no'));
+    }
     if (this.sourceRoute === GalleryRoute.Favorites && candidates.length > 1) {
       // F-123：收藏列表双站**并行竞速**——原串行 fallback 在网络差时最坏
       // 15s+30s 超时 ×2 = 90 秒转圈（用户反馈「收藏栏转圈过长」）。
@@ -1297,6 +1409,12 @@ export struct GalleryListScene {
       const outcome = await this.raceFavoriteSites(candidates, pageIndex);
       if (outcome !== null && outcome.result !== null) {
         this.activeSite = outcome.site;
+        // F-229：走竞速路径后仍要合并本地收藏——原来这里直接 return，
+        // 「全部」分类下本地收藏条目会消失（主站选表站时一直如此）。
+        if (this.favoriteCat === FavListUrlBuilder.FAV_CAT_ALL) {
+          return this.mergeLocalFavoritesIntoAllFavorites(outcome.result,
+            searchKeywordForRequest(this.keyword), pageIndex);
+        }
         return outcome.result;
       }
       throw new Error('Favorites list failed');
@@ -1338,6 +1456,21 @@ export struct GalleryListScene {
       }));
     }
     await Promise.all(tasks);
+    // F-229：两站各返回了什么必须可见（ok/状态码/条数/错误），
+    // 否则「只有 Ex 失败日志、表站像没发过请求」这种现场无从确认。
+    const raceNotes: string[] = [];
+    for (let i = 0; i < outcomes.length; i++) {
+      const o = outcomes[i];
+      const name = o.site === GallerySite.Ex ? 'Ex' : 'E';
+      if (o.result !== null) {
+        raceNotes.push(name + ':ok=' + (o.result.ok ? '1' : '0') + ',status=' +
+          o.result.statusCode.toString() + ',n=' + o.result.galleries.length.toString() + ',msg=' +
+          o.result.message);
+      } else {
+        raceNotes.push(name + ':err=' + (o.error !== null ? o.error.message : 'none'));
+      }
+    }
+    appLog.warn(getAbilityContext(), 'Favorites', 'race ' + raceNotes.join(' | '));
     let lastError: Error | null = null;
     for (let i = 0; i < outcomes.length; i++) {
       const outcome = outcomes[i];
@@ -1356,7 +1489,47 @@ export struct GalleryListScene {
 
   private visibleRemoteGalleries(galleries: GalleryInfo[]): GalleryInfo[] {
     const cloned = cloneGalleryInfos(galleries);
-    return this.shouldApplyLocalGalleryFilters() ? applyGalleryFilters(cloned) : cloned;
+    const filtered = this.shouldApplyLocalGalleryFilters() ? applyGalleryFilters(cloned) : cloned;
+    // F-141（用户要求）：搜索结果同语言优先——当前界面语言的图册排前面，
+    // 其余保持服务器相关性顺序不变（稳定分两组，不打乱组内次序）。
+    if (this.isSearchResultScene) {
+      const preferred = this.preferredSearchLanguage();
+      if (preferred.length > 0) {
+        const preferredList: GalleryInfo[] = [];
+        const rest: GalleryInfo[] = [];
+        for (let i = 0; i < filtered.length; i++) {
+          if (gallerySimpleLanguage(filtered[i]) === preferred) {
+            preferredList.push(filtered[i]);
+          } else {
+            rest.push(filtered[i]);
+          }
+        }
+        return preferredList.concat(rest);
+      }
+    }
+    return filtered;
+  }
+
+  // 搜索语言优先排序用的当前语言码：跟随 app_language 设置；System 跟设备。
+  private preferredSearchLanguage(): string {
+    const setting = appSettingsStore.getValue('app_language', 'System');
+    if (setting === 'zh-CN' || setting === 'zh-TW') {
+      return 'ZH';
+    }
+    if (setting === 'English') {
+      return 'EN';
+    }
+    try {
+      const systemLanguage = i18n.System.getSystemLanguage();
+      if (systemLanguage.startsWith('zh')) {
+        return 'ZH';
+      }
+      if (systemLanguage.startsWith('en')) {
+        return 'EN';
+      }
+    } catch (_error) {
+    }
+    return '';
   }
 
   private updateFavoriteCategories(categories: FavoriteCategoryInfo[] | undefined): void {
@@ -2171,6 +2344,9 @@ export struct GalleryListScene {
     if (this.delegateDetailToHost && this.onOpenDetailInHost(detailLink)) {
       return;
     }
+    // F-135：下滑收起的底坞信号是全局的，进详情必须复位——否则从列表
+    // 下拉状态点进图册，详情层和返回后的列表都收不到底坞。
+    resetAppChromeHidden();
     this.restoreDetailWithFade = false;
     this.activeSplitPane = SPLIT_PANE_FOCUS_RIGHT;
     if (this.showSearchResultScene) {
@@ -2892,7 +3068,8 @@ export struct GalleryListScene {
             },
             layoutWidthHint: this.useSplitLayout() ? this.splitListPaneWidth() : this.sceneContentWidth,
             scrollResetVersion: this.scrollResetVersion,
-            initialScrollOffset: this.isSearchResultScene ? 0 : this.listScrollOffset,
+            initialScrollOffset: this.listScrollOffset,
+            positionKey: this.cacheKey(),
             onScrollUpdate: (offset: number) => {
               this.listScrollOffset = offset;
               updateGalleryListScrollCache(this.cacheKey(), this.listScrollOffset);
@@ -3042,6 +3219,11 @@ export struct GalleryListScene {
                 // 主页详情联网成功也要回写下载记录：否则列表的上传者/评分/分类
                 // 永远停在导入时的旧值，与详情页割裂。
                 ehDownloadStore.updateGallery(detail);
+                // F-138：云端确认 OK 的元数据固化进图册目录 meta 文件。
+                const dlItem = ehDownloadStore.getItemByGid(detail.gid);
+                if (dlItem !== undefined && dlItem.archiveUri.length > 0) {
+                  writeGalleryMetaFile(dlItem.archiveUri, dlItem);
+                }
               },
               onDetailScrollUpdate: (offset: number) => {
                 this.detailScrollOffset = offset;

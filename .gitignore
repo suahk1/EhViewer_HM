@@ -50,3 +50,27 @@ docs/*.docx
 *.docx
 *.doc
 *.pdf
+
+# 本地交接文档含设备序列号等隐私，只允许存在本地
+/HANDOVER*.md
+
+# 本地调试数据（账号备份/元数据包/删除清单）只允许存在本地，禁止进 HAP 与仓库
+/entry/src/main/resources/rawfile/ehviewer_backup.json
+/entry/src/main/resources/rawfile/ehviewer_import.json
+/entry/src/main/resources/rawfile/ehviewer_import_1.zip
+/entry/src/main/resources/rawfile/ehviewer_import_2.zip
+/entry/src/main/resources/rawfile/eh_meta.tar
+/entry/src/main/resources/rawfile/delete_list.txt
+# 本地调试产物（界面布局 dump、设备库导出）只允许存在本地
+/c1[0-9].json
+/c2[0-9].json
+/c3[0-9].json
+/j[0-9]*.json
+/s1[0-9].json
+/st*.xml
+/v2_roll_*.json
+# 发布产物、本地备份与调试工具只允许存在本地
+/release/
+/backups/
+/tools/
+test_*.log

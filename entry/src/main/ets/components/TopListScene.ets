@@ -44,7 +44,7 @@ import {
   uiRadius,
   uiTabHeight
 } from '../shared/AppSurfaceStyle';
-import { LANGUAGE_REVISION_KEY, STATUS_BAR_HEIGHT_KEY, setActiveBackHandler, showTranslationToggleFeedback, runDetailBackHandler, createEmptyDetail, createEmptyTopListDetail, createEmptyTopListInfo, createEmptyTopListBucket, createEmptyTopListItem, cloneGalleryDetail, cloneGalleryInfo, cloneTopListDetail, currentGallerySite, uiText, clearActiveBackHandler } from '../shared/AppRuntime';
+import { LANGUAGE_REVISION_KEY, LIST_SCROLL_COMMAND_KEY, LIST_SCROLL_COMMAND_REVISION_KEY, STATUS_BAR_HEIGHT_KEY, setActiveBackHandler, showTranslationToggleFeedback, runDetailBackHandler, createEmptyDetail, createEmptyTopListDetail, createEmptyTopListInfo, createEmptyTopListBucket, createEmptyTopListItem, cloneGalleryDetail, cloneGalleryInfo, cloneTopListDetail, currentGallerySite, uiText, clearActiveBackHandler } from '../shared/AppRuntime';
 import { ActionBubble, GalleryListScene, GalleryListStateView } from './GalleryScenes';
 import { GalleryDetailHostScene } from './GalleryDetailHostScene';
 import { ReaderSessionScene } from './ReaderHostScene';
@@ -103,6 +103,9 @@ interface TopListNavigationCache {
 }
 
 let topListNavigationCache: TopListNavigationCache | null = null;
+
+// dock 连点刷新合并窗，避免连点变成连发请求。
+const DOCK_RESELECT_GUARD_MS: number = 1500;
 
 function cloneTopListDetailLink(link: GalleryDetailLink): GalleryDetailLink {
   return {
@@ -164,6 +167,10 @@ export struct TopListScene {
   @StorageProp(SPLIT_PANE_RATIO_REVISION_KEY) @Watch('onSplitPaneRatioRevisionChange') splitPaneRatioRevision: number = 0;
   @StorageLink(TRANSLATION_ENABLED_KEY) translationEnabled: boolean = false;
   @StorageProp(TRANSLATION_BUTTONS_VISIBLE_KEY) translationButtonsVisible: boolean = true;
+  // dock 点当前 tab：停在详情/榜单二级列表时退回榜单根部，否则刷新榜单并回顶。
+  @StorageProp(LIST_SCROLL_COMMAND_REVISION_KEY) @Watch('onDockReselect') listScrollCommandRevision: number = 0;
+  @State boardScrollResetToken: number = 0;
+  private dockRefreshGuardUntil: number = 0;
   private topListScrollOffset: number = 0;
   private detailScrollOffset: number = 0;
   private toolbarRestoring: boolean = false;
@@ -192,6 +199,27 @@ export struct TopListScene {
 
   onResetVersionChanged(): void {
     this.resetToTopLevel();
+  }
+
+  private onDockReselect(): void {
+    const command = AppStorage.get<string>(LIST_SCROLL_COMMAND_KEY) ?? '';
+    if (command !== 'reselect') {
+      return;
+    }
+    // 二级列表（某个榜单的合集）/ 详情 / 阅读器 / 标签搜索：先退回榜单根部。
+    if (this.showGalleryList || this.showDetail || this.showReader || this.showTagSearch) {
+      this.resetToTopLevel();
+      return;
+    }
+    const now = Date.now();
+    if (now < this.dockRefreshGuardUntil) {
+      return;
+    }
+    this.dockRefreshGuardUntil = now + DOCK_RESELECT_GUARD_MS;
+    this.topListScrollOffset = 0;
+    this.toolbarOffsetY = 0;
+    this.boardScrollResetToken += 1;
+    this.loadTopList();
   }
 
   private handleSystemBack(): boolean {
@@ -651,6 +679,7 @@ export struct TopListScene {
             topPadding: this.floatingToolbarHeight(),
             statusBarHeight: this.statusBarVp(),
             renderVersion: this.renderVersion,
+            scrollResetToken: this.boardScrollResetToken,
             translateTitles: this.translationEnabled,
             onSelectList: (index: number) => {
               if (this.selectedIndex === index) {
@@ -905,6 +934,7 @@ export struct TopListBoard {
   @Prop topPadding: number = 74;
   @Prop statusBarHeight: number = 0;
   @Prop renderVersion: number = 0;
+  @Prop @Watch('onScrollResetTokenChanged') scrollResetToken: number = 0;
   @Prop translateTitles: boolean = false;
   @State translationVisibleStart: number = -1;
   @State translationVisibleEnd: number = -1;
@@ -917,6 +947,10 @@ export struct TopListBoard {
     return scrollOffset;
   };
   private boardScroller: Scroller = new Scroller();
+
+  private onScrollResetTokenChanged(): void {
+    this.boardScroller.scrollTo({ xOffset: 0, yOffset: 0 });
+  }
 
   private tabsBarHeight(): number {
     return uiTabHeight() + 4;

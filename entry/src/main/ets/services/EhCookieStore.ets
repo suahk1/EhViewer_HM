@@ -1,10 +1,15 @@
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
+import { loadSecretText, removeSecretText, saveSecretText } from './RemoteStorageAssetStore';
 import { appSettingsStore } from './AppSettingsStore';
 import { galleryStatusStore } from './GalleryStatusStore';
 
 const PREFERENCES_NAME: string = 'ehviewer_session';
 const COOKIE_KEY: string = 'cookie_header';
+// 登录 cookie 的真身放系统加密存储，Preferences 只留占位符。
+// cookie 每次请求都要带，内存里的 this.cookieHeader 仍是明文，只有落盘加密。
+const COOKIE_ASSET_ALIAS: string = 'eh_cookie_header';
+const COOKIE_ASSET_PLACEHOLDER: string = 'asset:' + COOKIE_ASSET_ALIAS;
 const KEY_IPB_MEMBER_ID: string = 'ipb_member_id';
 const KEY_IPB_PASS_HASH: string = 'ipb_pass_hash';
 const KEY_IGNEOUS: string = 'igneous';
@@ -263,8 +268,21 @@ export class EhCookieStore {
     try {
       const prefs = await preferences.getPreferences(context, { name: PREFERENCES_NAME });
       const value = await prefs.get(COOKIE_KEY, '');
-      if (typeof value === 'string' && value.length > 0) {
-        this.setCookieHeader(value);
+      if (typeof value !== 'string' || value.length === 0) {
+        return;
+      }
+      if (value === COOKIE_ASSET_PLACEHOLDER) {
+        const secret = loadSecretText(COOKIE_ASSET_ALIAS);
+        if (secret.length > 0) {
+          this.setCookieHeader(secret);
+        }
+        return;
+      }
+      // 旧格式明文：迁入加密存储，文件里改回占位符。
+      this.setCookieHeader(value);
+      if (saveSecretText(COOKIE_ASSET_ALIAS, value)) {
+        await prefs.put(COOKIE_KEY, COOKIE_ASSET_PLACEHOLDER);
+        await prefs.flush();
       }
     } catch (error) {
       throw new Error(String(error));
@@ -273,8 +291,17 @@ export class EhCookieStore {
 
   async save(context: common.UIAbilityContext): Promise<void> {
     try {
+      const header = this.getStoredCookieHeader();
       const prefs = await preferences.getPreferences(context, { name: PREFERENCES_NAME });
-      await prefs.put(COOKIE_KEY, this.getStoredCookieHeader());
+      if (header.length === 0) {
+        removeSecretText(COOKIE_ASSET_ALIAS);
+        await prefs.put(COOKIE_KEY, '');
+      } else if (saveSecretText(COOKIE_ASSET_ALIAS, header)) {
+        await prefs.put(COOKIE_KEY, COOKIE_ASSET_PLACEHOLDER);
+      } else {
+        // 加密存储写入失败时退回明文，保证登录态不丢，下次保存再试迁移。
+        await prefs.put(COOKIE_KEY, header);
+      }
       await prefs.flush();
     } catch (error) {
       throw new Error(String(error));
@@ -283,6 +310,7 @@ export class EhCookieStore {
 
   async clearPersisted(context: common.UIAbilityContext): Promise<void> {
     this.clear();
+    removeSecretText(COOKIE_ASSET_ALIAS);
     try {
       const prefs = await preferences.getPreferences(context, { name: PREFERENCES_NAME });
       await prefs.put(COOKIE_KEY, '');

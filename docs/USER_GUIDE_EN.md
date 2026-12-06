@@ -235,7 +235,8 @@ When switching between app files and public Downloads, choose Migrate to copy ex
 - Long-press a card to enter multi-select.
 - Delete shows the selected count and asks for confirmation.
 - The status filter chooses Waiting, Downloading, Completed, Failed, and other visible states.
-- Expand the floating toolbar and choose Sort to order by gallery ID, added time, artist, title, rating, or file size in either direction. The choice is remembered. Artist ordering uses artist tags and puts unknown artists last; it does not change the download queue order.
+- Expand the floating toolbar and choose Sort to order by gallery ID, added time, artist, name, rating, or file size in either direction. The choice is remembered. Name ordering keeps every volume of the same series together, sorted by volume number (volume 10 comes after volume 2). Artist ordering uses artist tags and puts unknown artists last; unknown ratings and sizes are placed last as well. Sorting only affects the list, not the download queue order.
+- Expand the floating toolbar and choose Duplicate check: the app finds duplicated download records by gallery ID, storage directory, content fingerprint, and normalized titles, grouped into exact duplicates and suspected duplicates. After ticking items, Delete marked asks for confirmation first — deleting removes the records, local files, and cover images together, and the list stays where it is afterwards; tick "Do not ask again" to skip the dialog in the future. Tap an item to compare the galleries, or Ignore to skip a suspected group.
 - With no gallery selected, Download and Pause act on the galleries visible under the current status filter rather than every gallery.
 - Export writes a ZIP to the public Download root.
 
