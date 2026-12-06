@@ -93,7 +93,7 @@ import {
   startEhFrontingBenchmark,
 } from '../services/NetworkConfig';
 import { EhUrl } from '../services/EhUrl';
-import { saveUpdateHap, UpdateSaveResult } from '../services/UpdateDownloader';
+import { saveUpdateHap, UpdateDownloadControl, UpdateSaveResult } from '../services/UpdateDownloader';
 import { releaseUpdateChecker, ReleaseInfo, UpdateCheckResult } from '../services/ReleaseUpdateChecker';
 import {
   ehTagTranslationStore,
@@ -326,6 +326,7 @@ export struct SettingsScene {
   @State activeSplitPane: string = SPLIT_PANE_FOCUS_LEFT;
   @State restorePanelWithFade: boolean = false;
   @State updateDialogVisible: boolean = false;
+  private updateDownloadControl: UpdateDownloadControl | null = null;
   @State donateVisible: boolean = false;
   @State updateCurrentVersion: string = '';
   @State updateRelease: ReleaseInfo | null = null;
@@ -2002,14 +2003,24 @@ export struct SettingsScene {
     this.blockingBusyProgressText = '';
     this.blockingBusyProgressCurrent = 0;
     this.blockingBusyProgressTotal = 0;
-    const result: UpdateSaveResult = await saveUpdateHap(release.hapDownloadUrl, (received: number) => {
-      this.blockingBusyProgressCurrent = received;
-      this.blockingBusyProgressText = downloadSizeText(received);
-    });
+    this.updateDownloadControl = { cancelled: false };
+    const control = this.updateDownloadControl;
+    const result: UpdateSaveResult = await saveUpdateHap(release.hapDownloadUrl,
+      (received: number, total: number) => {
+        this.blockingBusyProgressCurrent = received;
+        this.blockingBusyProgressTotal = total;
+        this.blockingBusyProgressText = downloadSizeText(received) +
+          (total > 0 ? ' / ' + downloadSizeText(total) : '');
+      }, control);
     this.blockingBusyVisible = false;
+    this.updateDownloadControl = null;
     if (!result.ok) {
       this.statusText = result.message;
-      this.showResult('Check for updates', uiText('Update download failed') + '\n' + result.message);
+      if (result.message !== 'Download cancelled') {
+        this.showResult('Check for updates', uiText('Update download failed') + '\n' + result.message);
+      } else {
+        this.showResult('Check for updates', uiText('Download cancelled'));
+      }
       return;
     }
     // 下载完成必须弹正式结果框：原来只写一行顶部状态字，
@@ -4596,7 +4607,14 @@ export struct SettingsScene {
               this.dismissBlockingDone();
             }
           }
-        })
+          , showStop: true,
+          onStop: () => {
+            if (this.updateDownloadControl !== null) {
+              this.updateDownloadControl.cancelled = true;
+            }
+          },
+          showMinimize: true
+})
           .width(this.settingsLayerWidth())
           .height('100%')
           .position({ x: this.settingsLayerTranslateX(), y: 0 })

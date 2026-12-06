@@ -20,8 +20,18 @@ function pickFileName(url: string): string {
   return clean.length > 0 ? clean : 'update.hap';
 }
 
+export interface UpdateDownloadControl {
+  cancelled: boolean;
+}
+
+const UPDATE_CHUNK_BYTES: number = 4 * 1024 * 1024;
+
+// Range 分块下载：http.request 的响应是一次性返回的，拿不到中途进度，
+// 原实现下载 20MB 期间阻塞弹窗一直显示「正在下载安装包」且无法取消。
+// 改为按块请求并逐块落盘：每块结束更新一次进度、检查一次取消标志。
 export async function saveUpdateHap(url: string,
-  onProgress: (received: number) => void): Promise<UpdateSaveResult> {
+  onProgress: (received: number, total: number) => void,
+  control?: UpdateDownloadControl): Promise<UpdateSaveResult> {
   const result = new UpdateSaveResult();
   const context = getAbilityContext();
   if (context === undefined) {
@@ -34,21 +44,63 @@ export async function saveUpdateHap(url: string,
   }
   const fileName = pickFileName(url);
   let request: http.HttpRequest | null = null;
+  let tempFile: fs.File | null = null;
   try {
+    const tempPath = context.cacheDir + '/update_download_' + Date.now().toString() + '.hap';
+    // 首块请求同时拿到总大小
     request = acquireHttpRequest();
-    const response = await request.request(url, {
+    const head = await request.request(url, {
       method: http.RequestMethod.GET,
+      header: { 'Range': 'bytes=0-' + (UPDATE_CHUNK_BYTES - 1).toString() },
       connectTimeout: 20000,
       readTimeout: 300000,
       expectDataType: http.HttpDataType.ARRAY_BUFFER
     });
-    if (Number(response.responseCode) !== 200) {
-      result.message = 'HTTP ' + response.responseCode;
+    if (Number(head.responseCode) !== 206 && Number(head.responseCode) !== 200) {
+      result.message = 'HTTP ' + head.responseCode;
       return result;
     }
-    const bytes = response.result as ArrayBuffer;
-    onProgress(bytes.byteLength);
-
+    const rangeHeader = head.header !== undefined ? String(head.header['content-range'] ?? head.header['Content-Range'] ?? '') : '';
+    const totalMatch = /\/(\d+)\s*$/.exec(rangeHeader);
+    const total = totalMatch !== null ? Number(totalMatch[1]) : 0;
+    let received = 0;
+    tempFile = fs.openSync(tempPath, fs.OpenMode.CREATE | fs.OpenMode.TRUNC | fs.OpenMode.READ_WRITE);
+    const writeChunk = (data: ArrayBuffer): void => {
+      fs.writeSync(tempFile !== null ? tempFile.fd : -1, data);
+      received += data.byteLength;
+      onProgress(received, total > 0 ? total : received);
+    };
+    writeChunk(head.result as ArrayBuffer);
+    // 200 表示服务器不支持 Range（一次性返回了全量），直接收尾
+    if (Number(head.responseCode) === 200) {
+      onProgress(received, received);
+    } else {
+      while (received < total) {
+        if (control !== undefined && control.cancelled) {
+          result.message = 'Download cancelled';
+          return result;
+        }
+        const start = received;
+        const end = Math.min(start + UPDATE_CHUNK_BYTES - 1, total - 1);
+        retireHttpRequest(request);
+        request = acquireHttpRequest();
+        const chunk = await request.request(url, {
+          method: http.RequestMethod.GET,
+          header: { 'Range': 'bytes=' + start.toString() + '-' + end.toString() },
+          connectTimeout: 20000,
+          readTimeout: 300000,
+          expectDataType: http.HttpDataType.ARRAY_BUFFER
+        });
+        if (Number(chunk.responseCode) !== 206) {
+          result.message = 'HTTP ' + chunk.responseCode;
+          return result;
+        }
+        writeChunk(chunk.result as ArrayBuffer);
+      }
+    }
+    fs.closeSync(tempFile);
+    tempFile = null;
+    // 下载完成，弹系统保存选择器让用户选落盘位置（保持既有交互）
     const options = new picker.DocumentSaveOptions();
     options.newFileNames = [fileName];
     const viewPicker = new picker.DocumentViewPicker(context);
@@ -57,9 +109,7 @@ export async function saveUpdateHap(url: string,
       result.message = 'Save cancelled';
       return result;
     }
-    const file = fs.openSync(uris[0], fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
-    fs.writeSync(file.fd, bytes);
-    fs.closeSync(file);
+    fs.copyFile(tempPath, uris[0]);
     result.ok = true;
     result.path = fileName;
     return result;
@@ -68,6 +118,12 @@ export async function saveUpdateHap(url: string,
     result.message = err.code + ' ' + (err.message ?? '');
     return result;
   } finally {
+    if (tempFile !== null) {
+      try {
+        fs.closeSync(tempFile);
+      } catch (_closeError) {
+      }
+    }
     if (request !== null) {
       // 统一延迟销毁，避免与 native 网络线程收尾抢同一个句柄。
       retireHttpRequest(request);
