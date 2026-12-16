@@ -1,5 +1,6 @@
 import { http } from '@kit.NetworkKit';
 import { appSettingsStore } from './AppSettingsStore';
+import { getAbilityContext } from '../shared/AppRuntime';
 import { applyConfiguredProxyOptions } from './NetworkConfig';
 import {
   SavedTranslationApi,
@@ -11,6 +12,11 @@ import { translationConversationLog } from './TranslationConversationLog';
 import { acquireHttpRequest, cancelHttpRequest, retireHttpRequest } from './HttpRequestLifecycle';
 
 export const TRANSLATION_ENABLED_KEY: string = 'ehviewerTranslationEnabled';
+// 拆分后的三个独立开关：列表标题、详情标题、评论。
+// 分别持久化到设置项，互不影响；总开关关闭时三者一律不生效。
+export const TRANSLATION_LIST_TITLES_KEY: string = 'ehviewerTranslationListTitles';
+export const TRANSLATION_DETAIL_TITLE_KEY: string = 'ehviewerTranslationDetailTitle';
+export const TRANSLATION_COMMENTS_KEY: string = 'ehviewerTranslationComments';
 export const TRANSLATION_ERROR_REVISION_KEY: string = 'ehviewerTranslationErrorRevision';
 export const TRANSLATION_ERROR_MESSAGE_KEY: string = 'ehviewerTranslationErrorMessage';
 
@@ -298,6 +304,15 @@ export class EhTranslationService {
     // 配置变化自然 miss；重新开启时已翻译内容秒显（联网阅读类 APP，
     // 1 分钟前的结果重开还要重新加载是体验灾难——用户 2026-11-13 定）。
     AppStorage.setOrCreate<boolean>(TRANSLATION_ENABLED_KEY, enabled);
+    // 总开关状态落盘：原来只写内存，重启后翻译总是回到关闭，
+    // 用户每次开机都得重新点一遍。
+    appSettingsStore.setValue('translation_enabled', enabled ? 'On' : 'Off');
+    const toggleContext = getAbilityContext();
+    if (toggleContext !== undefined) {
+      // setValue 只改内存，必须 save 才落盘，否则重启后开关回到默认关闭。
+      appSettingsStore.save(toggleContext).catch(() => {
+      });
+    }
     if (!enabled) {
       translationSessionRevision++;
       this.clearCache();
@@ -433,8 +448,12 @@ export class EhTranslationService {
     // allowWhenDisabled 只决定是否忽略翻译总开关，不能影响请求合并。
     // 漫画逐行翻译带 allowWhenDisabled 进入时若走单条路径，会变成每行一个请求；
     // 机器翻译并发上限为 1，一页几十行就要串行发几十个请求，且任一行失败整页失败。
+    // 合批只对网页/机器翻译有效：它们支持一次提交多行并按分隔符拆分。
+    // AI 接口合批反而更慢更脆——要等攒批、要按分隔符解析，
+    // 一批里任一条被截断或没按格式返回，整批都要重来（用户体感是「很久都翻不完」）。
+    // 所以 AI 走单条请求，由并发槽控制节奏。
     if (appSettingsStore.getValue('translation_batch_enabled', 'On') === 'On' &&
-      (isMachineTranslationProvider(provider) || providerUsesServiceTranslation(provider))) {
+      isMachineTranslationProvider(provider)) {
       return await this.enqueueTranslationBatch(text, target, provider, contentKind, requestKey, priority,
         allowWhenDisabled, cancellationToken);
     }
@@ -753,8 +772,10 @@ export class EhTranslationService {
     cancellationToken?: TranslationCancellationToken): Promise<string> {
     const chunks = splitTranslationText(text, 900);
     const translated: string[] = [];
-    const page = await requestText('https://www.bing.com/translator', http.RequestMethod.GET, '', '', '',
-      webTranslationHeaders('https://www.bing.com/translator', '', 'text/html,application/xhtml+xml'), true,
+    // 国内访问 www.bing.com 会 302 到 cn.bing.com，而 requestText 禁用了跟随重定向
+    // （防 Authorization 泄露），拿到 302/Cloudflare 挑战页就会失败。翻译页与接口统一走 cn 节点。
+    const page = await requestText('https://cn.bing.com/translator', http.RequestMethod.GET, '', '', '',
+      webTranslationHeaders('https://cn.bing.com/translator', '', 'text/html,application/xhtml+xml'), true,
       allowWhenDisabled, cancellationToken);
     const ig = firstRegexGroup(page, /IG:\"([^\"]+)\"/);
     const abuse = /params_AbusePreventionHelper\s*=\s*\[(\d+),\"([^\"]+)/.exec(page);
@@ -771,10 +792,10 @@ export class EhTranslationService {
         ['token', abuse[2]],
         ['key', abuse[1]]
       ]);
-      const url = 'https://www.bing.com/ttranslatev3?isVertical=1&IG=' + encodeURIComponent(ig) + '&IID=' +
+      const url = 'https://cn.bing.com/ttranslatev3?isVertical=1&IG=' + encodeURIComponent(ig) + '&IID=' +
         encodeURIComponent((iid.length > 0 ? iid : 'translator.5025') + '.1');
       const body = await requestText(url, http.RequestMethod.POST, form, '', '',
-        webTranslationHeaders('https://www.bing.com/translator', 'https://www.bing.com'), true, allowWhenDisabled,
+        webTranslationHeaders('https://cn.bing.com/translator', 'https://cn.bing.com'), true, allowWhenDisabled,
         cancellationToken);
       const parsed = JSON.parse(body) as BingTranslationResult[];
       const value = parsed?.[0]?.translations?.[0]?.text;
@@ -1120,6 +1141,12 @@ function apiErrorMessage(body: string): string {
   } catch (_error) {
   }
   const normalized = body.replace(/\s+/g, ' ').trim();
+  // 翻译接口返回整页 HTML（Cloudflare 挑战页 / 错误页）时，截断的 HTML 对用户毫无意义，
+  // 只保留一个可识别的结论。
+  if (normalized.indexOf('Just a moment') >= 0 || normalized.indexOf('cloudflare') >= 0 ||
+    normalized.indexOf('<!doctype') >= 0 || normalized.indexOf('<html') >= 0) {
+    return 'Cloudflare challenge';
+  }
   return normalized.length > 160 ? normalized.substring(0, 160) + '...' : normalized;
 }
 
@@ -1466,9 +1493,10 @@ function isMachineTranslationProvider(provider: string): boolean {
 
 function machineProviderFallbackOrder(primaryProvider: string): string[] {
   const result: string[] = [primaryProvider];
-  // 国内直连三家排前（Bing/百度/有道），国外两家垫底：
-  // 主选是 Google 时被墙可无缝落到国内服务，反之亦然（F-108）。
-  const fallbacks: string[] = ['Bing Web', 'Baidu Web', 'Youdao Web', 'Google Web', 'MyMemory', 'Lingva'];
+  // 按国内实测可用性排序（2026-12 复测，本机网络）：
+  // cn.bing 通、MyMemory 通；百度 transapi 已风控（errno 1022）、有道 aidemo 需登录（401）、
+  // Google 被墙、Lingva 被 Cloudflare 拦截。故把可用的两家排前，其余留作容错。
+  const fallbacks: string[] = ['Bing Web', 'MyMemory', 'Baidu Web', 'Youdao Web', 'Google Web', 'Lingva'];
   for (let i = 0; i < fallbacks.length; i++) {
     if (result.indexOf(fallbacks[i]) < 0) {
       result.push(fallbacks[i]);
@@ -1681,6 +1709,9 @@ function friendlyTranslationError(error: Error): string {
   const lower = detail.toLowerCase();
   if (lower.indexOf('timeout') >= 0 || lower.indexOf('timed out') >= 0 || lower.indexOf('2300028') >= 0) {
     return 'Translation timed out';
+  if (lower.indexOf('cloudflare') >= 0) {
+    return 'Translation service is blocked, switch translation source or try later';
+  }
   }
   return 'Translation failed: ' + detail.replace(/^Error:\s*/, '');
 }

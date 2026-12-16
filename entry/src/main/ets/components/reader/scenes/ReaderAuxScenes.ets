@@ -3,12 +3,19 @@ import { KeyboardAvoidMode } from '@kit.ArkUI';
 import { beginAppKeyboardAvoidance, restoreAppKeyboardAvoidance } from '../../../shared/KeyboardAvoidance';
 import { CommentComposer } from '../../detail/CommentComposer';
 import {
+  TRANSLATION_COMMENTS_KEY,
   TRANSLATION_ENABLED_KEY,
+  TRANSLATION_DETAIL_TITLE_KEY,
   ehTranslationService,
   translationPriorityForIndex
 } from '../../../services/EhTranslationService';
-import { TRANSLATION_BUTTONS_VISIBLE_KEY } from '../../../services/AppSettingsStore';
-import { nextFloatingToolbarOffset, showTranslationToggleFeedback, uiText } from '../../../shared/AppRuntime';
+import { appSettingsStore, TRANSLATION_BUTTONS_VISIBLE_KEY } from '../../../services/AppSettingsStore';
+import {
+  getAbilityContext,
+  nextFloatingToolbarOffset,
+  showTranslationToggleFeedback,
+  uiText
+} from '../../../shared/AppRuntime';
 import {
   themeDividerColor,
   themePageBackground,
@@ -45,6 +52,10 @@ export struct CommentsScene {
   onOpenGalleryLink: (url: string) => void = (_url: string) => {};
   @StorageProp('statusBarHeight') statusBarHeightPx: number = 0;
   @StorageLink(TRANSLATION_ENABLED_KEY) translationEnabled: boolean = false;
+  @StorageLink(TRANSLATION_DETAIL_TITLE_KEY) detailTitleEnabled: boolean = true;
+  // 评论页此前直接拿总开关当评论开关：详情长按把评论关掉后评论照样翻，
+  // 而且点评论页按钮走的是总开关 setEnabled(false)，会把列表/详情一起关掉。
+  @StorageLink(TRANSLATION_COMMENTS_KEY) commentsEnabled: boolean = true;
   @StorageProp(TRANSLATION_BUTTONS_VISIBLE_KEY) translationButtonsVisible: boolean = true;
   @State translationVisibleStart: number = -1;
   @State translationVisibleEnd: number = -1;
@@ -70,8 +81,12 @@ export struct CommentsScene {
     this.previousKeyboardAvoidMode = null;
   }
 
+  private commentsTranslationOn(): boolean {
+    return this.translationEnabled && this.commentsEnabled;
+  }
+
   private translationPriorityFor(index: number): number {
-    if (!this.translationEnabled) {
+    if (!this.commentsTranslationOn()) {
       return 0;
     }
     return translationPriorityForIndex(index, this.translationVisibleStart, this.translationVisibleEnd);
@@ -145,7 +160,7 @@ export struct CommentsScene {
             Row() {
               TranslationText({
                 sourceText: this.galleryTitle,
-                translationEnabled: this.translationEnabled,
+                translationEnabled: this.translationEnabled && this.detailTitleEnabled,
                 fontSizeValue: 12,
                 lineHeightValue: 18,
                 fontColorValue: themeSecondaryText(),
@@ -170,7 +185,7 @@ export struct CommentsScene {
                 maxLines: 1000,
                 compact: false,
                 openGalleryLinksInApp: true,
-                translateComment: this.translationEnabled,
+                translateComment: this.commentsTranslationOn(),
                 translationPriority: this.translationPriorityFor(index),
                 onVoteComment: this.onVoteComment,
                 onOpenGalleryLink: this.onOpenGalleryLink,
@@ -206,15 +221,26 @@ export struct CommentsScene {
         statusBarHeight: this.statusBarVp(),
         title: uiText('Comments'),
         showAction: this.translationButtonsVisible,
-        actionChecked: this.translationEnabled,
+        actionChecked: this.commentsTranslationOn(),
         actionIcon: $r('sys.symbol.translate'),
         translateY: this.toolbarOffsetY,
         onBack: this.onBack,
         onAction: () => {
           // F-120：先存切换后的新值再反馈，取反旧值会让提示与实际状态反向。
-          const nextTranslation = !this.translationEnabled;
-          ehTranslationService.setEnabled(nextTranslation);
-          showTranslationToggleFeedback(this.getUIContext(), nextTranslation);
+          // 只切「评论翻译」开关，不再动总开关（原实现会把列表和详情一起关掉）。
+          const nextTranslation = !this.commentsTranslationOn();
+          if (nextTranslation) {
+            this.translationEnabled = true;
+            appSettingsStore.setValue('translation_enabled', 'On');
+          }
+          this.commentsEnabled = nextTranslation;
+          appSettingsStore.setValue('translation_comments_enabled', nextTranslation ? 'On' : 'Off');
+          const toggleContext = getAbilityContext();
+          if (toggleContext !== undefined) {
+            appSettingsStore.save(toggleContext).catch(() => {
+            });
+          }
+          showTranslationToggleFeedback(this.getUIContext(), nextTranslation, 'comments');
         }
       })
     }

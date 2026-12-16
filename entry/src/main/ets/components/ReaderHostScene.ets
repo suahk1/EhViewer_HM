@@ -11,13 +11,14 @@ import { readerImageRequestControl } from '../services/ReaderImageRequestControl
 import { appSettingsStore } from '../services/AppSettingsStore';
 import { galleryPageCache } from '../services/GalleryPageCache';
 import { cloudReaderImageKey, readerPageSourceGuard } from '../services/ReaderPageSourceGuard';
-import {
+import { 
   createReaderSessionState,
   readerSessionStore,
   ReaderSessionPageState,
   READER_SESSION_REVISION_KEY
 } from '../services/ReaderSessionStore';
 import { CHINESE_PAGE_SKIP_MESSAGE, readerComicTranslationService } from '../services/ReaderComicTranslationService';
+import { galleryMatchesTargetLanguage, gallerySkipNoticeText, pageSkipNoticeText } from '../services/TranslationTargetSupport';
 import { readerOcrDebugLog } from '../services/ReaderOcrDebugLog';
 import { cancelQueuedReaderImageRequests, IMAGE_DOWNLOAD_PRIORITY_READER, readerImageCache } from '../services/ReaderImageCache';
 import {
@@ -62,6 +63,8 @@ export struct ReaderSessionScene {
   @State comicTranslationNoticeRevision: number = 0;
   // 中文页提示每个阅读会话只弹一次：中文漫画翻页时每页都提示就是噪音。
   private chinesePageNoticeShown: boolean = false;
+  // 图册整体已是中文：本次阅读不再发起任何翻译请求（逐页 OCR 也一样跳过）。
+  private chineseGallerySkipped: boolean = false;
   @StorageProp(READER_SESSION_REVISION_KEY) @Watch('onSessionRevisionChange') sessionRevision: number = 0;
   private loadedSessionRevision: number = -1;
   private readerPreviewMap: Map<number, GalleryPreview> = new Map();
@@ -129,6 +132,11 @@ export struct ReaderSessionScene {
     // 必须再手动点一次浮动按钮才会生效。
     this.comicTranslationActive = appSettingsStore.getValue('reader_translation_enabled', 'Off') === 'On';
     this.detail = cloneGalleryDetail(session.detail);
+    if (this.comicTranslationActive && this.galleryIsChineseForTranslation()) {
+      // 持久开关自动恢复为「开」时不经过 toggleComicTranslation，图册级中文检查要在这里补上；
+      // 否则整本中文的图册会被逐页送 OCR，先触发页级「检测到中文页面」并把提示用掉。
+      this.chineseGallerySkipped = true;
+    }
     this.statusText = session.statusText;
     this.detailRequestUrl = session.detailRequestUrl;
     this.listRequestUrl = session.listRequestUrl;
@@ -958,6 +966,11 @@ export struct ReaderSessionScene {
   }
 
   private requestReaderTranslationWindow(forceCurrent: boolean = false): void {
+    if (this.chineseGallerySkipped || this.galleryIsChineseForTranslation()) {
+      // 中文图册：翻页、预加载都不要再排翻译任务，避免反复 OCR 与重复提示。
+      this.chineseGallerySkipped = true;
+      return;
+    }
     const currentPageIndex = this.pageIndex;
     const first = Math.max(0, currentPageIndex - 1);
     const last = Math.min(this.readerTotalPages() - 1, currentPageIndex + 2);
@@ -984,6 +997,15 @@ export struct ReaderSessionScene {
   }
 
   private queueReaderTranslationIfNeeded(index: number, page: GalleryPage, force: boolean): void {
+    if (this.chineseGallerySkipped || this.galleryIsChineseForTranslation()) {
+      // 逐页入口（setReaderPage/applyCachedReaderPage）原先不走图册级检查，
+      // 持久开关自动开启时会把中文图册整本送 OCR 并触发页级提示；这里统一拦掉。
+      this.chineseGallerySkipped = true;
+      if (force) {
+        this.finishReaderTranslationRefresh(index);
+      }
+      return;
+    }
     if (!this.comicTranslationActive || index < this.pageIndex - 1 || index > this.pageIndex + 2) {
       if (force) {
         this.finishReaderTranslationRefresh(index);
@@ -1082,7 +1104,7 @@ export struct ReaderSessionScene {
           if (!this.chinesePageNoticeShown) {
             this.chinesePageNoticeShown = true;
             setTimeout(() => {
-              this.setComicTranslationNotice('Detected Chinese page, translation skipped');
+              this.setComicTranslationNotice(pageSkipNoticeText());
             }, 1800);
           }
           return;
@@ -1125,12 +1147,34 @@ export struct ReaderSessionScene {
     if (!enabled) {
       return;
     }
+    // 图册级预判：整本已是中文时不开翻译任务。
+    // 旧实现只靠逐页 OCR 判断，每页都会重新识别一遍并各自走到提示分支，
+    // 用户看到的就是「翻一页提醒一次」。
+    if (this.galleryIsChineseForTranslation()) {
+      this.chineseGallerySkipped = true;
+      if (!this.chinesePageNoticeShown) {
+        this.chinesePageNoticeShown = true;
+        this.setComicTranslationNotice(gallerySkipNoticeText());
+      }
+      return;
+    }
     this.preloadReaderPages(this.pageIndex);
     this.requestReaderTranslationWindow(false);
   }
 
+  // 详情页原始语言字段最权威（'chinese'），其次详情/列表语言码与标题特征。
+  // 按目标语言判定「整本已是要翻成的语言」：目标语言切到 English 时跳过英文图册，不再一律当中文拦。
+  private galleryIsChineseForTranslation(): boolean {
+    return galleryMatchesTargetLanguage(this.detail);
+  }
+
   private refreshVisibleComicTranslations(pageIndexes: number[]): void {
     this.comicTranslationActive = true;
+    if (this.chineseGallerySkipped || this.galleryIsChineseForTranslation()) {
+      // 中文图册下拉刷新也不再 OCR/翻译，避免又一次重复提示。
+      this.chineseGallerySkipped = true;
+      return;
+    }
     const refreshed: number[] = [];
     for (let i = 0; i < pageIndexes.length; i++) {
       const index = pageIndexes[i];

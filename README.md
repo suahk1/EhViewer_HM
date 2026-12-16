@@ -19,7 +19,7 @@
 
 EhViewer HM 是 Android 版 EhViewer 的鸿蒙移植版本，用 ArkTS / ArkUI 重写，一套代码适配手机、折叠屏、平板与电脑窗口。
 
-当前版本：`0.1.0`。本应用仅为客户端，不提供、不托管任何内容；使用前请确认所在地区的法律法规与目标网站的服务条款。
+当前版本：`0.1.3`。本应用仅为客户端，不提供、不托管任何内容；使用前请确认所在地区的法律法规与目标网站的服务条款。
 
 ## 功能
 
@@ -81,10 +81,12 @@ EhViewer HM 是 Android 版 EhViewer 的鸿蒙移植版本，用 ArkTS / ArkUI �
 
 ## 安装
 
-请在 [GitHub Releases](https://github.com/suahk1/EhViewer_HM/releases) 下载最新的 HAP，使用 [小白调试助手](https://github.com/likuai2010/auto-installer) 安装，无需 HDC 与数据线。
+请在 [GitHub Releases](https://github.com/suahk1/EhViewer_HM/releases) 下载最新的 HAP，使用 [小白调试助手](https://github.com/likuai2010/auto-installer) 自动签名后安装。完整步骤、签名说明与常见问题见 **[HAP 安装部署教程](docs/HAP_DEPLOY.md)**。
 
-- 当前版本：`0.1.0`
-- 安装包：`EhViewer_HM_0.1.0.hap`
+> HAP 只能在 HarmonyOS 6.0.0(20) 及以上的鸿蒙设备上安装；安卓设备上点开 `.hap` 会报「解析包错误」。Release 里的 HAP 是开发调试签名，其他设备请用小白调试助手自动重签后安装。已有的安装/升级请用覆盖安装以保留数据。
+
+- 当前版本：`0.1.3`
+- 安装包：`EhViewer_HM_0.1.3.hap`
 - 目标 API：`26.0.0`
 - 兼容 API：`6.0.0(20)`
 
@@ -93,7 +95,7 @@ EhViewer HM 是 Android 版 EhViewer 的鸿蒙移植版本，用 ArkTS / ArkUI �
 也可以走开发者通道：
 
 ```bash
-hdc install EhViewer_HM_0.1.0.hap
+hdc install EhViewer_HM_0.1.3.hap
 ```
 
 覆盖安装保留应用数据；卸载重装会清空登录状态、下载记录与阅读进度。

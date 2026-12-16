@@ -30,13 +30,13 @@ import {
   rememberContinuationRoute,
   takePendingContinuationSnapshot
 } from '../services/DistributedContinuationService';
-import { AppToastHost, EhDrawer } from '../components/NavigationComponents';
+import { EhDrawer } from '../components/NavigationComponents';
 import { RemoteSyncDetailOverlay } from '../components/RemoteSyncDetailOverlay';
 import { bumpDockRevision, dockItemKeys } from '../services/DockLayoutStore';
 import { REMOTE_SYNC_DETAIL_VISIBLE_KEY } from '../services/RemoteStorageSyncService';
 import { ConfirmActionOverlay } from '../components/ConfirmActionOverlay';
 import { FloatingDock, DockMoreMenu, APP_DOCK_BAR_HEIGHT, DOCK_MORE_MENU_HEIGHT,
-  appDockBottomGap } from '../components/FloatingDock';
+  appDockBottomGap, appDockBottomInset } from '../components/FloatingDock';
 import { ehDownloadFileStore } from '../services/EhDownloadFileStore';
 import { resetAppChromeHidden, reportAppOverlayHidden, APP_CHROME_HIDDEN_KEY, APP_OVERLAY_HIDDEN_KEY,
   ZIP_DELETE_ASK_VISIBLE_KEY, ZIP_DELETE_ASK_MESSAGE_KEY, ZIP_DELETE_ASK_PATH_KEY,
@@ -938,8 +938,12 @@ struct Index {
             .shadow({ radius: 14, color: 'rgba(0,0,0,0.25)', offsetX: 0, offsetY: 3 })
         }
         .width('100%')
+        .height('100%')
+        .justifyContent(FlexAlign.End)
         .alignItems(HorizontalAlign.Center)
-        .position({ y: '88%' })
+        // 原来固定 88% 位置会压在底坞胶囊上，这里改为按底坞避让抬上去。
+        .padding({ bottom: this.appToastBottom() })
+        .hitTestBehavior(HitTestMode.None)
         .zIndex(999)
       }
     }
@@ -968,6 +972,13 @@ struct Index {
       return 24;
     }
     return Math.max(12, (this.viewportWidth - this.dockBarWidth) / 2);
+  }
+
+  private appToastBottom(): number {
+    if (this.shouldShowDock() && !this.chromeHidden && !this.overlayHidden) {
+      return appDockBottomInset(this.bottomAvoidHeight) + 14;
+    }
+    return this.bottomAvoidHeight + 28;
   }
 
   // 底栏常驻位 = 胶囊高度 + 手势条避让（bottomAvoidHeight 已是 vp）；

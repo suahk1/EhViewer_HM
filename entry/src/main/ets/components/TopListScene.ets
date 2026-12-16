@@ -4,10 +4,10 @@ import { EhHttpClient, TopListLoadResult } from '../services/EhHttpClient';
 import { AsyncRequestGate } from '../services/HttpRequestLifecycle';
 import {
   TRANSLATION_ENABLED_KEY,
-  ehTranslationService,
+  TRANSLATION_LIST_TITLES_KEY,
   translationPriorityForIndex
 } from '../services/EhTranslationService';
-import { TRANSLATION_BUTTONS_VISIBLE_KEY } from '../services/AppSettingsStore';
+import { appSettingsStore, TRANSLATION_BUTTONS_VISIBLE_KEY } from '../services/AppSettingsStore';
 import { DEFAULT_ADVANCE_SEARCH, ListMode } from '../services/EhUrl';
 import { DetailSearchRequest } from '../services/GalleryDetailSupport';
 import { CoverSearchSource } from '../model/GalleryModels';
@@ -44,7 +44,7 @@ import {
   uiRadius,
   uiTabHeight
 } from '../shared/AppSurfaceStyle';
-import { LANGUAGE_REVISION_KEY, LIST_SCROLL_COMMAND_KEY, LIST_SCROLL_COMMAND_REVISION_KEY, STATUS_BAR_HEIGHT_KEY, setActiveBackHandler, showTranslationToggleFeedback, runDetailBackHandler, createEmptyDetail, createEmptyTopListDetail, createEmptyTopListInfo, createEmptyTopListBucket, createEmptyTopListItem, cloneGalleryDetail, cloneGalleryInfo, cloneTopListDetail, currentGallerySite, uiText, clearActiveBackHandler } from '../shared/AppRuntime';
+import { getAbilityContext, LANGUAGE_REVISION_KEY, LIST_SCROLL_COMMAND_KEY, LIST_SCROLL_COMMAND_REVISION_KEY, STATUS_BAR_HEIGHT_KEY, setActiveBackHandler, showTranslationToggleFeedback, runDetailBackHandler, createEmptyDetail, createEmptyTopListDetail, createEmptyTopListInfo, createEmptyTopListBucket, createEmptyTopListItem, cloneGalleryDetail, cloneGalleryInfo, cloneTopListDetail, currentGallerySite, uiText, clearActiveBackHandler } from '../shared/AppRuntime';
 import { ActionBubble, GalleryListScene, GalleryListStateView } from './GalleryScenes';
 import { GalleryDetailHostScene } from './GalleryDetailHostScene';
 import { ReaderSessionScene } from './ReaderHostScene';
@@ -166,6 +166,7 @@ export struct TopListScene {
   @StorageProp(STATUS_BAR_HEIGHT_KEY) statusBarHeightPx: number = 0;
   @StorageProp(SPLIT_PANE_RATIO_REVISION_KEY) @Watch('onSplitPaneRatioRevisionChange') splitPaneRatioRevision: number = 0;
   @StorageLink(TRANSLATION_ENABLED_KEY) translationEnabled: boolean = false;
+  @StorageLink(TRANSLATION_LIST_TITLES_KEY) listTitlesEnabled: boolean = true;
   @StorageProp(TRANSLATION_BUTTONS_VISIBLE_KEY) translationButtonsVisible: boolean = true;
   // dock 点当前 tab：停在详情/榜单二级列表时退回榜单根部，否则刷新榜单并回顶。
   @StorageProp(LIST_SCROLL_COMMAND_REVISION_KEY) @Watch('onDockReselect') listScrollCommandRevision: number = 0;
@@ -680,7 +681,7 @@ export struct TopListScene {
             statusBarHeight: this.statusBarVp(),
             renderVersion: this.renderVersion,
             scrollResetToken: this.boardScrollResetToken,
-            translateTitles: this.translationEnabled,
+            translateTitles: this.translationEnabled && this.listTitlesEnabled,
             onSelectList: (index: number) => {
               if (this.selectedIndex === index) {
                 return;
@@ -815,16 +816,28 @@ export struct TopListScene {
         Column() {
           if (this.translationButtonsVisible) {
             ActionBubble({
-              label: this.translationEnabled ? uiText('Show original titles') : uiText('Translate titles'),
+              label: this.translationEnabled && this.listTitlesEnabled ? uiText('Show original titles') :
+                uiText('Translate titles'),
               symbolIcon: $r('sys.symbol.translate'),
               isEnabled: true,
-              checked: this.translationEnabled,
+              checked: this.translationEnabled && this.listTitlesEnabled,
               primary: true,
               directTap: true,
               onTapAction: () => {
-                const nextTranslation = !this.translationEnabled;
-                ehTranslationService.setEnabled(nextTranslation);
-                showTranslationToggleFeedback(this.getUIContext(), nextTranslation);
+                // 与列表页同一套语义：只切「列表标题翻译」，关闭时不连坐总开关。
+                const nextTranslation = !(this.translationEnabled && this.listTitlesEnabled);
+                if (nextTranslation) {
+                  AppStorage.setOrCreate<boolean>(TRANSLATION_ENABLED_KEY, true);
+                  appSettingsStore.setValue('translation_enabled', 'On');
+                }
+                AppStorage.setOrCreate<boolean>(TRANSLATION_LIST_TITLES_KEY, nextTranslation);
+                appSettingsStore.setValue('translation_list_titles_enabled', nextTranslation ? 'On' : 'Off');
+                const toggleContext = getAbilityContext();
+                if (toggleContext !== undefined) {
+                  appSettingsStore.save(toggleContext).catch(() => {
+                  });
+                }
+                showTranslationToggleFeedback(this.getUIContext(), nextTranslation, 'list');
               }
             })
           }
@@ -959,6 +972,10 @@ export struct TopListBoard {
   private translationPriorityFor(index: number): number {
     if (!this.translateTitles) {
       return 0;
+    }
+    // 同上：范围未上报时按前两屏估算，避免首屏完全不翻。
+    if (this.translationVisibleStart < 0 || this.translationVisibleEnd < 0) {
+      return index < 8 ? 2 : 1;
     }
     return translationPriorityForIndex(index, this.translationVisibleStart, this.translationVisibleEnd);
   }
@@ -1153,6 +1170,7 @@ export struct TopListChip {
   item: TopListItem = createEmptyTopListItem();
   @Prop rank: number = 0;
   @Prop translateTitle: boolean = false;
+  @StorageLink(TRANSLATION_LIST_TITLES_KEY) listTitlesEnabled: boolean = true;
   @Prop translationPriority: number = 2;
   onTap: () => void = () => {};
 
@@ -1172,7 +1190,7 @@ export struct TopListChip {
       Column() {
         TranslationText({
           sourceText: this.item.value,
-          translationEnabled: this.translateTitle,
+          translationEnabled: this.translateTitle && this.listTitlesEnabled,
           translationPriority: this.translationPriority,
           fontSizeValue: 13,
           lineHeightValue: 18,

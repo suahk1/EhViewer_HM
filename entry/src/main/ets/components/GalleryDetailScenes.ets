@@ -4,9 +4,11 @@ import { cloneTagInfo } from '../shared/GalleryClones';
 import { GalleryTagInfo } from '../model/GalleryModels';
 import { ArchiveOption, ArchiverInfo, ArchiverOption, HathArchiveList, TorrentInfo } from '../model/GalleryModels';
 import { ehTagTranslationStore } from '../services/EhTagTranslationStore';
-import { TRANSLATION_ENABLED_KEY, ehTranslationService } from '../services/EhTranslationService';
-import { TRANSLATION_BUTTONS_VISIBLE_KEY } from '../services/AppSettingsStore';
+import { TRANSLATION_COMMENTS_KEY, TRANSLATION_DETAIL_TITLE_KEY, TRANSLATION_ENABLED_KEY, ehTranslationService } from '../services/EhTranslationService';
+import { appSettingsStore, TRANSLATION_BUTTONS_VISIBLE_KEY } from '../services/AppSettingsStore';
+import { compactGalleryTitle } from '../services/GalleryDetailSupport';
 import {
+  getAbilityContext,
   BOTTOM_AVOID_HEIGHT_KEY,
   LANGUAGE_REVISION_KEY,
   STATUS_BAR_HEIGHT_KEY,
@@ -347,6 +349,8 @@ export struct GalleryDetailScene {
   @StorageProp(STATUS_BAR_HEIGHT_KEY) statusBarHeightPx: number = 0;
   @StorageProp(BOTTOM_AVOID_HEIGHT_KEY) bottomAvoidHeight: number = 0;
   @StorageLink(TRANSLATION_ENABLED_KEY) translationEnabled: boolean = false;
+  @StorageLink(TRANSLATION_DETAIL_TITLE_KEY) detailTitleEnabled: boolean = true;
+  @StorageLink(TRANSLATION_COMMENTS_KEY) commentsEnabled: boolean = true;
   @StorageProp(TRANSLATION_BUTTONS_VISIBLE_KEY) translationButtonsVisible: boolean = true;
 
   private statusBarVp(): number {
@@ -411,6 +415,61 @@ export struct GalleryDetailScene {
       return this.detail.previewPages;
     }
     return this.detail.previewSet.length > 0 ? 1 : 0;
+  }
+
+  // 顶栏「译」短按：只切详情标题翻译，不牵连列表与评论。
+  private toggleDetailTitleTranslation(): void {
+    const next = !(this.translationEnabled && this.detailTitleEnabled);
+    if (next) {
+      // 直接赋值 @StorageLink 成员：本组件内 AppStorage.setOrCreate 不会回写自己的绑定，
+      // 导致 translateTitle 一直是 false（实测日志 tt=false、按钮却亮）。
+      this.translationEnabled = true;
+      appSettingsStore.setValue('translation_enabled', 'On');
+    }
+    this.applyTranslationSwitches(next, this.commentsEnabled);
+    showTranslationToggleFeedback(this.getUIContext(), next, 'detail-title');
+  }
+
+  // 顶栏「译」长按：仅标题 → 标题+评论 → 全关 循环，省掉弹窗一层操作。
+  private cycleDetailTranslationScope(): void {
+    const totalOn = this.translationEnabled;
+    const titleOn = this.detailTitleEnabled;
+    const commentsOn = this.commentsEnabled;
+    let nextTitle = titleOn;
+    let nextComments = commentsOn;
+    if (!totalOn || (!titleOn && !commentsOn)) {
+      nextTitle = true;
+      nextComments = false;
+    } else if (titleOn && !commentsOn) {
+      nextComments = true;
+    } else {
+      nextTitle = false;
+      nextComments = false;
+    }
+    if (nextTitle || nextComments) {
+      this.translationEnabled = true;
+      appSettingsStore.setValue('translation_enabled', 'On');
+    }
+    this.applyTranslationSwitches(nextTitle, nextComments);
+    if (nextTitle && nextComments) {
+      showTranslationToggleFeedback(this.getUIContext(), true);
+    } else if (nextTitle) {
+      showTranslationToggleFeedback(this.getUIContext(), true, 'detail-title-only');
+    } else {
+      showTranslationToggleFeedback(this.getUIContext(), false);
+    }
+  }
+
+  private applyTranslationSwitches(title: boolean, comments: boolean): void {
+    this.detailTitleEnabled = title;
+    this.commentsEnabled = comments;
+    appSettingsStore.setValue('translation_detail_title_enabled', title ? 'On' : 'Off');
+    appSettingsStore.setValue('translation_comments_enabled', comments ? 'On' : 'Off');
+    const toggleContext = getAbilityContext();
+    if (toggleContext !== undefined) {
+      appSettingsStore.save(toggleContext).catch(() => {
+      });
+    }
   }
 
   private openPreviewJumpPanel(): void {
@@ -516,14 +575,15 @@ export struct GalleryDetailScene {
               DetailHeader({
                 detail: this.detail,
                 downloadText: this.downloadText,
-                translateTitle: this.translationEnabled,
+                translateTitle: this.translationEnabled && this.detailTitleEnabled,
                 onDownload: this.onDownload,
                 onRead: this.onRead,
                 onUploaderSearch: this.onUploaderSearch,
                 onCategorySearch: this.onCategorySearch
               })
             }
-            .reuseId('detail-header')
+            // 不参与复用：头部只有一个，复用会替换组件实例，
+            // 异步翻译回填写到被弃用的实例上，界面看不到译文。
             ListItem() {
               DetailInfoBlock({
                 detail: this.detail,
@@ -584,7 +644,7 @@ export struct GalleryDetailScene {
                 onRetrySection: () => {
                   this.onRetrySections('comments');
                 },
-                translateComments: this.translationEnabled,
+                translateComments: this.translationEnabled && this.commentsEnabled,
                 onComments: this.onComments,
                 onVoteComment: this.onVoteComment,
                 onOpenGalleryLink: this.onOpenCommentGalleryLink
@@ -668,9 +728,18 @@ export struct GalleryDetailScene {
         // 阅读器漫画翻译是独立功能，不受影响。
         EhSubNavBar({
           statusBarHeight: this.statusBarVp(),
-          title: galleryDisplayTitle(this.detail),
+          // 顶栏单行宽度有限，用精简标题（去掉社团/翻译组括号）才显示得全；
+          // 顶部不做翻译，完整译文在下方标题区。
+          title: compactGalleryTitle(galleryDisplayTitle(this.detail)),
           translateY: this.toolbarOffsetY,
-          onBack: this.onBack
+          onBack: this.onBack,
+          showTranslateAction: true,
+          onToggleTranslate: () => {
+            this.toggleDetailTitleTranslation();
+          },
+          onTranslateLongPress: () => {
+            this.cycleDetailTranslationScope();
+          }
         })
       }
       .width('100%')

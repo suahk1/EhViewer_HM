@@ -1,4 +1,5 @@
 import { ehTranslationService } from '../services/EhTranslationService';
+import { titleLanguageMarker, titleMatchesTargetLanguage, translationTargetCode } from '../services/TranslationTargetSupport';
 
 @Component
 export struct TranslationText {
@@ -102,8 +103,6 @@ export struct TranslationText {
   }
 
   private requestTranslationIfNeeded(): void {
-    // F-124 诊断日志：定位「列表标题不翻译」。F-205 降为 debug：列表每张卡每次都会走到这里，
-    // 用 info 会在滑动时每秒刷几十条同步日志（关闭翻译时也在刷）。
     if (this.translationEnabled) {
       console.debug('[TranslationDiag] request gate: enabled=' + this.translationEnabled.toString() +
         ' priority=' + this.translationPriority.toString() +
@@ -113,18 +112,16 @@ export struct TranslationText {
     if (!this.translationEnabled || this.translationPriority <= 0 || this.sourceText.trim().length === 0) {
       return;
     }
-    if (this.isMostlyChinese(this.sourceText)) {
+    // 已是目标语言的文本不再送翻：跟着「目标语言」设置走，不再写死中文。
+    if (titleMatchesTargetLanguage(this.sourceText)) {
       return;
     }
     if (this.isOnomatopoeiaOnly(this.sourceText)) {
       return;
     }
-    // F-139：标题带中文版标记（[Chinese]/汉化/中文）的本子已经是中文版，
-    // 假名占比高会让 isMostlyChinese 放行——显式拦截，不再发起翻译。
-    const lowered = this.sourceText.toLowerCase();
-    if (lowered.indexOf('[chinese]') >= 0 || lowered.indexOf('[chinese ') >= 0 ||
-      this.sourceText.indexOf('汉化') >= 0 || this.sourceText.indexOf('漢化') >= 0 ||
-      this.sourceText.indexOf('中文') >= 0) {
+    // 标题带语言标记（[Chinese]/[English]/汉化 ...）且标记语言就是目标语言时不翻；
+    // 标记语言不是目标语言（例如目标英文、标题带 [Chinese]）则该翻。
+    if (titleLanguageMarker(this.sourceText) === translationTargetCode()) {
       return;
     }
     if (this.translatedText.length > 0) {

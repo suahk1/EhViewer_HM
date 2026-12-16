@@ -1579,6 +1579,13 @@ export function zhText(text: string): string {
     case 'Title and comment translation providers': return '标题与评论翻译服务';
     case 'Title and comment translation on': return '已开启标题与评论翻译';
     case 'Title and comment translation off': return '已关闭标题与评论翻译';
+    case 'Title translation on (title only)': return '已开启仅标题翻译';
+    case 'List title translation on': return '已开启列表标题翻译';
+    case 'List title translation off': return '已关闭列表标题翻译';
+    case 'Detail title translation on': return '已开启详情标题翻译';
+    case 'Detail title translation off': return '已关闭详情标题翻译';
+    case 'Comment translation on': return '已开启评论翻译';
+    case 'Comment translation off': return '已关闭评论翻译';
     case 'Translation feature': return '翻译功能';
     case 'Moved to trash, kept 7 days': return '已移入冷冻区，保留 7 天可后悔';
     case 'Purged expired trash': return '清掉过期冷冻目录';
@@ -1618,6 +1625,7 @@ export function zhText(text: string): string {
     case 'Choose the web translation service': return '选择网页翻译服务';
     case 'Merge translation requests': return '合并翻译请求';
     case 'Combine pending texts into fewer requests; AI batches contain up to 5 texts': return '合并待翻译文本以减少请求；AI 每批最多合并 5 条';
+    case 'Combine pending texts into fewer requests; applies to web translation only (AI translates one by one)': return '合并待翻译文本以减少请求；仅网页翻译有效，AI 逐条翻译';
     case 'AI translation': return 'AI 翻译';
     case 'AI translation service': return 'AI 翻译服务';
     case 'Choose the AI translation service': return '选择 AI 翻译服务';
@@ -1715,6 +1723,8 @@ export function zhText(text: string): string {
     case 'Loading available models...': return '正在获取可用模型…';
     case 'Available models could not be loaded': return '无法获取可用模型';
     case 'Translation timed out': return '翻译超时';
+    case 'Translation service is blocked, switch translation source or try later': return '翻译服务被拦截，请切换翻译源或稍后再试';
+    case 'Cloudflare challenge': return 'Cloudflare 验证';
     case 'Translation API key is missing': return '未填写翻译 API 密钥';
     case 'Translation model is missing': return '未选择翻译模型';
     case 'No custom translation API is selected': return '未选择自定义翻译 API';
@@ -2731,6 +2741,13 @@ export function zhText(text: string): string {
     case 'Log saved to': return '日志已保存到';
     case 'Export saved': return '导出成功';
     case 'Detected Chinese page, translation skipped': return '检测到中文页面，本页跳过翻译';
+    case 'This gallery is already in English': return '本图册已是英文，无需翻译';
+    case 'This gallery is already in Japanese': return '本图册已是日文，无需翻译';
+    case 'This gallery is already in Korean': return '本图册已是韩文，无需翻译';
+    case 'Detected English page, translation skipped': return '检测到英文页面，本页跳过翻译';
+    case 'Detected Japanese page, translation skipped': return '检测到日文页面，本页跳过翻译';
+    case 'Detected Korean page, translation skipped': return '检测到韩文页面，本页跳过翻译';
+    case 'This gallery is already in Chinese': return '本图册已是中文，无需翻译';
     case 'Backup note: login session and remote storage password are not included; sign in and re-enter the password after restore': return '备份不含登录会话与远程存储密码，恢复后需重新登录并重输密码';
     case 'Export write failed': return '导出写入失败';
     case 'Cleaned': return '已清理';

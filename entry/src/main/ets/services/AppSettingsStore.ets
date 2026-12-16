@@ -11,6 +11,12 @@ const PREFERENCES_NAME: string = 'ehviewer_settings';
 const VALUES_KEY: string = 'values';
 export const HISTORY_INFO_SIZE_KEY: string = 'history_info_size';
 export const DEFAULT_HISTORY_INFO_SIZE: string = '100';
+// 翻译四开关的 AppStorage key。与 EhTranslationService 导出的常量同名同值，
+// 这里本地声明是为了避免 service 与 settings 互相 import 形成循环。
+const TRANSLATION_ENABLED_APP_KEY: string = 'ehviewerTranslationEnabled';
+const TRANSLATION_LIST_TITLES_APP_KEY: string = 'ehviewerTranslationListTitles';
+const TRANSLATION_DETAIL_TITLE_APP_KEY: string = 'ehviewerTranslationDetailTitle';
+const TRANSLATION_COMMENTS_APP_KEY: string = 'ehviewerTranslationComments';
 export const TRANSLATION_BUTTONS_VISIBLE_KEY: string = 'ehviewer_translation_buttons_visible';
 export const READER_TRANSLATION_BUTTON_VISIBLE_KEY: string = 'ehviewer_reader_translation_button_visible';
 export const DEFAULT_FAVORITE_SLOT_SETTING_KEY: string = 'default_fav_slot';
@@ -80,6 +86,10 @@ export function defaultSettingEntries(): SettingEntry[] {
     { key: 'reader_translation_button_y_ratio', value: '0.35' },
     { key: 'translation_provider', value: 'Bing Web' },
     { key: 'translation_machine_provider', value: 'Bing Web' },
+    { key: 'translation_enabled', value: 'Off' },
+    { key: 'translation_list_titles_enabled', value: 'On' },
+    { key: 'translation_detail_title_enabled', value: 'On' },
+    { key: 'translation_comments_enabled', value: 'On' },
     { key: 'translation_batch_enabled', value: 'On' },
     { key: 'translation_ai_enabled', value: 'Off' },
     { key: 'translation_ai_provider', value: 'DeepSeek' },
@@ -315,6 +325,18 @@ export class AppSettingsStore {
     }
   }
 
+  // 启动时把翻译的四个开关从设置项同步到 AppStorage，界面按钮与各页面据此取值。
+  syncTranslationSwitches(): void {
+    AppStorage.setOrCreate<boolean>(TRANSLATION_ENABLED_APP_KEY,
+      this.getValue('translation_enabled', 'Off') === 'On');
+    AppStorage.setOrCreate<boolean>(TRANSLATION_LIST_TITLES_APP_KEY,
+      this.getValue('translation_list_titles_enabled', 'On') === 'On');
+    AppStorage.setOrCreate<boolean>(TRANSLATION_DETAIL_TITLE_APP_KEY,
+      this.getValue('translation_detail_title_enabled', 'On') === 'On');
+    AppStorage.setOrCreate<boolean>(TRANSLATION_COMMENTS_APP_KEY,
+      this.getValue('translation_comments_enabled', 'On') === 'On');
+  }
+
   syncTranslationButtonVisibility(): void {
     AppStorage.setOrCreate<boolean>(TRANSLATION_BUTTONS_VISIBLE_KEY,
       this.getValue('translation_buttons_enabled', 'On') === 'On');
@@ -539,6 +561,7 @@ export class AppSettingsStore {
     } finally {
       this.syncTranslationButtonVisibility();
       this.syncReaderTranslationButtonVisibility();
+      this.syncTranslationSwitches();
     }
   }
 

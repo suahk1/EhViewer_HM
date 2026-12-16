@@ -1,4 +1,5 @@
 import { GalleryRoute } from '../model/GalleryModels';
+import { TRANSLATION_DETAIL_TITLE_KEY, TRANSLATION_ENABLED_KEY, TRANSLATION_LIST_TITLES_KEY } from '../services/EhTranslationService';
 import { ehCookieStore } from '../services/EhCookieStore';
 import { DownloadInfo, ehDownloadStore } from '../services/EhDownloadStore';
 import { HomeLimits, HomeLimitsResult, homeLimitsService } from '../services/HomeLimitsService';
@@ -544,6 +545,14 @@ export struct EhNavBar {
   @Prop showBookmarkButton: boolean = false;
   @Prop showSearchButton: boolean = false;
   @Prop showRefreshButton: boolean = true;
+  // 顶栏翻译开关：控制本页列表标题翻译，开时高亮、关时变灰。
+  @Prop showTranslateButton: boolean = false;
+  // 高亮状态在组件内直接订阅，父级 @Prop 透传会慢一拍（实测开启后仍显示灰色）。
+  @StorageLink(TRANSLATION_ENABLED_KEY) translationTotalOn: boolean = false;
+  @StorageLink(TRANSLATION_LIST_TITLES_KEY) translationListOn: boolean = true;
+  private translateActive(): boolean {
+    return this.translationTotalOn && this.translationListOn;
+  }
   @Prop showBackButton: boolean = false;
   @Prop searchShowsAdvancedButton: boolean = false;
   @Prop showBackdrop: boolean = true;
@@ -555,6 +564,7 @@ export struct EhNavBar {
   onCloudMatch: () => void = () => {};
   onBack: () => void = () => {};
   onSearch: () => void = () => {};
+  onToggleTranslate: () => void = () => {};
   onSearchFocus: () => void = () => {};
   onAdvanced: () => void = () => {};
   onFavoriteButton: () => void = () => {};
@@ -731,6 +741,25 @@ export struct EhNavBar {
           .layoutWeight(1)
           .margin({ left: 12 })
 
+          if (this.showTranslateButton) {
+            Button({ type: ButtonType.Circle, stateEffect: true }) {
+              // 统一用系统 translate 图标（文/A），别用汉字「译」：切到其他界面语言看不懂。
+              SymbolGlyph($r('sys.symbol.translate'))
+                .fontSize(20)
+                .fontColor([this.translateActive() ? themeSelectedButtonTextColor() : navigationTitleText()])
+            }
+            .width(this.actionSize())
+            .height(this.actionSize())
+            .backgroundColor(this.translateActive() ? themeSelectedButtonColor() :
+              uiMaterialBackground(navigationActionBackground(themeOnPrimaryActionBackground())))
+            .margin({ left: 6 })
+            .flexShrink(0)
+            .border({ width: 1, color: this.translateActive() ? themeSelectedButtonColor() : uiButtonHighlightBorderColor() })
+            .backgroundEffect(uiTransparentButtonBackgroundEffect())
+            .systemMaterial(uiButtonMaterial())
+            .onClick(() => { this.onToggleTranslate(); })
+          }
+
           if (this.showRefreshButton) {
             Button({ type: ButtonType.Circle, stateEffect: true }) {
               SymbolGlyph($r('sys.symbol.play_arrow_triangle_2_circlepath'))
@@ -865,6 +894,14 @@ export struct EhSubNavBar {
   @Prop title: string = '';
   @Prop showAction: boolean = false;
   @Prop translateTitle: boolean = false;
+  // 详情页顶栏的翻译开关按钮：开启时高亮，关闭变灰；长按选择翻译范围。
+  @Prop showTranslateAction: boolean = false;
+  // 同 EhNavBar：状态在组件内订阅，避免高亮滞后。
+  @StorageLink(TRANSLATION_ENABLED_KEY) translationTotalOn: boolean = false;
+  @StorageLink(TRANSLATION_DETAIL_TITLE_KEY) translationDetailOn: boolean = true;
+  private translateActive(): boolean {
+    return this.translationTotalOn && this.translationDetailOn;
+  }
   @Prop actionChecked: boolean = false;
   @Prop actionIcon: Resource = $r('sys.symbol.share');
   @Prop translateY: number = 0;
@@ -872,6 +909,8 @@ export struct EhSubNavBar {
   @Prop showBackdrop: boolean = true;
   onBack: () => void = () => {};
   onAction: () => void = () => {};
+  onToggleTranslate: () => void = () => {};
+  onTranslateLongPress: () => void = () => {};
   @StorageProp(LANGUAGE_REVISION_KEY) languageRevision: number = 0;
   @StorageProp(THEME_REVISION_KEY) themeRevision: number = 0;
   @StorageProp(MAIN_CONTENT_WIDTH_VP_KEY) contentWidth: number = 360;
@@ -937,6 +976,30 @@ export struct EhSubNavBar {
         })
           .layoutWeight(1)
           .margin({ left: 12 })
+
+        if (this.showTranslateAction) {
+          Button({ type: ButtonType.Circle, stateEffect: true }) {
+            // 与评论区/阅读器统一：系统 translate 图标（文/A）。
+            SymbolGlyph($r('sys.symbol.translate'))
+              .fontSize(22)
+              .fontColor([this.translateActive() ? themeSelectedButtonTextColor() : navigationTitleText()])
+          }
+          .width(this.actionSize())
+          .height(this.actionSize())
+          .backgroundColor(this.translateActive() ? themeSelectedButtonColor() :
+            uiMaterialBackground(navigationActionBackground(themeOnPrimaryActionBackground())))
+          .margin({ left: 8 })
+          .flexShrink(0)
+          .border({ width: 1, color: this.translateActive() ? themeSelectedButtonColor() : uiButtonHighlightBorderColor() })
+          .backgroundEffect(uiTransparentButtonBackgroundEffect())
+          .systemMaterial(uiButtonMaterial())
+          .onClick(() => {
+            this.onToggleTranslate();
+          })
+          .gesture(LongPressGesture().onAction(() => {
+            this.onTranslateLongPress();
+          }))
+        }
 
         if (this.showAction) {
           Button({ type: ButtonType.Circle, stateEffect: true }) {

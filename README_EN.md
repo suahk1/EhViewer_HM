@@ -21,7 +21,7 @@ English · [简体中文](README.md)
 
 EhViewer HM is a HarmonyOS port of the Android EhViewer app, rewritten in ArkTS / ArkUI. One codebase covers phones, foldables, tablets and desktop windows.
 
-Current version: `0.1.0`. This app is a client only and hosts no content. Check the laws of your region and the terms of service of the sites you use.
+Current version: `0.1.3`. This app is a client only and hosts no content. Check the laws of your region and the terms of service of the sites you use.
 
 ## Features
 
@@ -83,10 +83,12 @@ Three things to know before starting:
 
 ## Installation
 
-Download the latest HAP from [GitHub Releases](https://github.com/suahk1/EhViewer_HM/releases) and install it with [Xiaobai Debug Assistant](https://github.com/likuai2010/auto-installer). No HDC and no cable required.
+Download the latest HAP from [GitHub Releases](https://github.com/suahk1/EhViewer_HM/releases) and install it with [Xiaobai Debug Assistant](https://github.com/likuai2010/auto-installer), which re-signs it with your Huawei account. For step-by-step instructions, signing notes and troubleshooting, see the [HAP deployment guide](docs/HAP_DEPLOY.md) (in Chinese).
 
-- Current version: `0.1.0`
-- Package: `EhViewer_HM_0.1.0.hap`
+> HAP installs only on HarmonyOS 6.0.0 (API 20) and later. Opening a `.hap` on Android fails with a package parse error. The HAP in Releases is signed with a development certificate; use the assistant to re-sign it for your own device.
+
+- Current version: `0.1.3`
+- Package: `EhViewer_HM_0.1.3.hap`
 - Target API: `26.0.0`
 - Compatible API: `6.0.0(20)`
 
@@ -95,7 +97,7 @@ Xiaobai Debug Assistant: keep the phone and the computer on the same LAN, start 
 Alternatively use the developer channel:
 
 ```bash
-hdc install EhViewer_HM_0.1.0.hap
+hdc install EhViewer_HM_0.1.3.hap
 ```
 
 Installing over an existing build keeps app data; uninstalling clears sign-in state, downloads and reading progress.

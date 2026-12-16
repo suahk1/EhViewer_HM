@@ -31,23 +31,51 @@ import {
 } from '../../shared/AppSurfaceStyle';
 import { GalleryThumb, galleryThumbnailAspectRatio } from '../GalleryCards';
 import { copyTextToClipboard } from './DetailInfo';
-import { TranslationText } from '../TranslationComponents';
+import { ehTranslationService } from '../../services/EhTranslationService';
 @Component
 export struct DetailHeader {
   @Prop @Watch('onDetailChange') detail: GalleryDetail = createEmptyDetail();
   @Prop downloadText: string = 'Download';
-  @Prop translateTitle: boolean = false;
+  // 本组件的 aboutToAppear 往往早于父级给出真实开关值（AppStorage 同步滞后），
+  // 只靠出现时请求会直接 return，之后变为 true 也没人再触发，标题就永远不翻。
+  @Prop @Watch('onTranslateTitleChange') translateTitle: boolean = false;
   onDownload: () => void = () => {};
   onRead: () => void = () => {};
   onUploaderSearch: () => void = () => {};
   onCategorySearch: () => void = () => {};
   @State coverAspectRatio: number = 0.75;
+  // 标题译文由本组件自己持有：共享组件在该位置实测「赋值成功但界面不刷新」，
+  // 这里直接请求并在自身状态里保存，绕开实例复用与重建的影响。
+  @State translatedTitle: string = '';
+  private titleRequestVersion: number = 0;
 
   aboutToAppear(): void {
     this.syncCoverAspectRatio();
+    this.refreshTitleTranslation();
+  }
+
+  onTranslateTitleChange(): void {
+    this.refreshTitleTranslation();
+  }
+
+  private refreshTitleTranslation(): void {
+    this.titleRequestVersion++;
+    const version = this.titleRequestVersion;
+    const source = galleryDisplayTitle(this.detail);
+    this.translatedTitle = '';
+    if (!this.translateTitle || source.trim().length === 0) {
+      return;
+    }
+    ehTranslationService.translateTitle(source, 2).then((translated: string) => {
+      if (version === this.titleRequestVersion && this.translateTitle) {
+        this.translatedTitle = translated;
+      }
+    }).catch(() => {
+    });
   }
 
   onDetailChange(): void {
+    this.refreshTitleTranslation();
     this.syncCoverAspectRatio();
   }
 
@@ -76,15 +104,14 @@ export struct DetailHeader {
           .width(this.detailThumbWidth())
           .aspectRatio(this.coverAspectRatio)
         Column() {
-          TranslationText({
-            sourceText: galleryDisplayTitle(this.detail),
-            translationEnabled: this.translateTitle,
-            fontSizeValue: 18,
-            fontWeightValue: FontWeight.Bold,
-            fontColorValue: themePrimaryText(),
-            lineHeightValue: 24,
-            maxLinesValue: 5
-          })
+          Text(this.translateTitle && this.translatedTitle.length > 0 ?
+            this.translatedTitle : galleryDisplayTitle(this.detail))
+            .fontSize(18)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(themePrimaryText())
+            .lineHeight(24)
+            .maxLines(5)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
             .onClick(() => {
               copyTextToClipboard(galleryDisplayTitle(this.detail), this.getUIContext());
             })

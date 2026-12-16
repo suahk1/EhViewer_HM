@@ -287,6 +287,12 @@ function extractSimilarTitle(title: string): string {
   return value.trim();
 }
 
+// 顶栏标题用精简版：去掉社团/作者括号与翻译组标记，单行能显示完整。
+export function compactGalleryTitle(title: string): string {
+  const compact = extractSimilarTitle(title);
+  return compact.length > 0 ? compact : title;
+}
+
 function firstArtistTag(groups: GalleryTagGroup[]): string {
   for (let i = 0; i < groups.length; i++) {
     if (groups[i].namespace === 'artist' && groups[i].tags.length > 0) {

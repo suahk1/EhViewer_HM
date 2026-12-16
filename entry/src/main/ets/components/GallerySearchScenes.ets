@@ -1570,6 +1570,10 @@ export struct SearchActionColumn {
 export struct ActionBubble {
   @Prop label: string = '';
   @Prop symbolIcon: Resource = $r('sys.symbol.plus');
+  // 查重图标：描边文档（右上）叠实心文档（左下），一个白底一个黑底；节点内叠两个系统符号。
+  @Prop docPairIcon: boolean = false;
+  // 按字形实测大小给的单独字号（0=默认）；同一排里各符号字面大小 0.53~0.92em 不等，靠这个拉齐视觉体量。
+  @Prop iconSize: number = 0;
   @Prop isEnabled: boolean = true;
   @Prop active: boolean = false;
   @Prop checked: boolean = false;
@@ -1600,6 +1604,18 @@ export struct ActionBubble {
     return normalizeFloatingActionSide(this.side) === FLOATING_ACTION_SIDE_LEFT;
   }
 
+  private symbolFontSize(): number {
+    if (this.iconSize > 0) {
+      return this.iconSize;
+    }
+    return this.primary ? 26 : 20;
+  }
+
+  private iconColor(): ResourceColor {
+    return this.isEnabled ?
+      (this.checked ? themePrimaryColor() : floatingActionForeground()) : themeInactiveActionText();
+  }
+
   private buttonColor(): string {
     return this.primary || this.checked ? themePrimaryColor() : themeControlNeutralBackground();
   }
@@ -1626,12 +1642,26 @@ export struct ActionBubble {
   @Builder
   private buttonBubble() {
     Stack({ alignContent: Alignment.Center }) {
-      SymbolGlyph(this.symbolIcon)
-        .fontSize(this.primary ? 26 : 20)
-        // checked 态在玻璃透明底上不能用 onPrimary 白：浅色模式下整颗按钮全白
-        // （F-118 用户实测）。改用主题色，浅色/深色玻璃上都醒目。
-        .fontColor([this.isEnabled ?
-          (this.checked ? themePrimaryColor() : floatingActionForeground()) : themeInactiveActionText()])
+      if (this.docPairIcon) {
+        Stack({ alignContent: Alignment.Center }) {
+          SymbolGlyph($r('sys.symbol.doc_text'))
+            .fontSize(this.primary ? 21 : 18)
+            .fontColor([this.iconColor()])
+            .offset({ x: this.primary ? 3 : 2.2, y: this.primary ? -3 : -2.2 })
+          SymbolGlyph($r('sys.symbol.doc_text_fill'))
+            .fontSize(this.primary ? 19 : 17)
+            .fontColor([this.iconColor()])
+            .offset({ x: this.primary ? -2.5 : -1.8, y: this.primary ? 2.5 : 1.8 })
+        }
+        .width(this.primary ? 30 : 26)
+        .height(this.primary ? 30 : 26)
+      } else {
+        SymbolGlyph(this.symbolIcon)
+          .fontSize(this.symbolFontSize())
+          // checked 态在玻璃透明底上不能用 onPrimary 白：浅色模式下整颗按钮全白
+          // （F-118 用户实测）。改用主题色，浅色/深色玻璃上都醒目。
+          .fontColor([this.iconColor()])
+      }
 
       if (this.badgeText.length > 0) {
         // 选中数角标：常驻在主钮右上角，勾选状态一目了然（F-142 用户要求）。

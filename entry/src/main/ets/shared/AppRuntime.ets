@@ -304,8 +304,26 @@ export function showRaisedToast(uiContext: UIContext, message: string, durationM
   AppStorage.setOrCreate<number>(APP_TOAST_REVISION_KEY, revision + 1);
 }
 
-// 翻译开关切换的即时反馈：6 个 UI 入口共用（F-109 按钮无反馈）。
-export function showTranslationToggleFeedback(uiContext: UIContext, enabled: boolean): void {
+// 翻译开关切换的即时反馈：各入口共用（F-109 按钮无反馈）。
+// scope 对应不同入口翻的内容：list=列表主题/榜单/下载标题，detail-title=详情标题（短按），
+// comments=评论，detail-title-only=详情长按循环到「仅标题」；其余（详情标题+评论/全关）用通用文案。
+export function showTranslationToggleFeedback(uiContext: UIContext, enabled: boolean, scope: string = ''): void {
+  if (scope === 'list') {
+    showRaisedToast(uiContext, uiStatusText(enabled ? 'List title translation on' : 'List title translation off'));
+    return;
+  }
+  if (scope === 'detail-title') {
+    showRaisedToast(uiContext, uiStatusText(enabled ? 'Detail title translation on' : 'Detail title translation off'));
+    return;
+  }
+  if (scope === 'comments') {
+    showRaisedToast(uiContext, uiStatusText(enabled ? 'Comment translation on' : 'Comment translation off'));
+    return;
+  }
+  if (scope === 'detail-title-only') {
+    showRaisedToast(uiContext, uiStatusText('Title translation on (title only)'));
+    return;
+  }
   showRaisedToast(uiContext, uiStatusText(enabled ?
     'Title and comment translation on' : 'Title and comment translation off'));
 }
@@ -1858,7 +1876,7 @@ function sourceSettingsRows(panel: SettingsPanel, themeName: string, entries: Se
         'Export recorded AI translation conversations to public Downloads', 'Export', 'action'));
     }
     rows.push(optionSettingsRow('translation_batch_enabled', 'Merge translation requests',
-      'Combine pending texts into fewer requests; AI batches contain up to 5 texts', entries, ON_OFF_OPTIONS));
+      'Combine pending texts into fewer requests; applies to web translation only (AI translates one by one)', entries, ON_OFF_OPTIONS));
     if (!aiEnabled) {
       rows.push(staticSettingsRow('translation_public_notice', 'Public translation notice',
         'Public providers require no token but may be rate-limited or unavailable; translated text is sent to the selected service',

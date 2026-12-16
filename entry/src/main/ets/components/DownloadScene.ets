@@ -38,7 +38,7 @@ import {
 } from '../services/AppSettingsStore';
 import {
   TRANSLATION_ENABLED_KEY,
-  ehTranslationService,
+  TRANSLATION_LIST_TITLES_KEY,
   translationPriorityForIndex,
 } from '../services/EhTranslationService';
 import {
@@ -1348,6 +1348,7 @@ export struct DownloadScene {
   @StorageProp(BOTTOM_AVOID_HEIGHT_KEY) bottomAvoidHeight: number = 0;
   @StorageProp(SPLIT_PANE_RATIO_REVISION_KEY) @Watch('onSplitPaneRatioRevisionChange') splitPaneRatioRevision: number = 0;
   @StorageLink(TRANSLATION_ENABLED_KEY) translationEnabled: boolean = false;
+  @StorageLink(TRANSLATION_LIST_TITLES_KEY) listTitlesEnabled: boolean = true;
   @StorageProp(TRANSLATION_BUTTONS_VISIBLE_KEY) translationButtonsVisible: boolean = true;
   @StorageProp(FLOATING_ACTION_HOLDING_HAND_REVISION_KEY) @Watch('onHoldingHandSettingChanged')
   holdingHandSettingRevision: number = 0;
@@ -3158,6 +3159,9 @@ export struct DownloadScene {
     if (!this.translationEnabled) {
       return 0;
     }
+    if (this.translationVisibleStart < 0 || this.translationVisibleEnd < 0) {
+      return index < Math.max(1, this.downloadColumnCount()) * 4 ? 2 : 1;
+    }
     return translationPriorityForIndex(index, this.translationVisibleStart, this.translationVisibleEnd,
       this.downloadColumnCount());
   }
@@ -4253,7 +4257,7 @@ export struct DownloadScene {
         GalleryThumbCard({
           gallery: this.galleryWithLocalCover(item),
           selected: this.isDownloadSelected(item.gid),
-          translateTitle: this.translationEnabled,
+          translateTitle: this.translationEnabled && this.listTitlesEnabled,
           translationPriority: this.translationPriorityFor(index),
           localOnly: this.isLocalOnlyItem(item),
           cloudOnly: this.isCloudIdentityItem(item),
@@ -4280,7 +4284,7 @@ export struct DownloadScene {
         GalleryListRow({
           gallery: item,
           selected: this.isDownloadSelected(item.gid),
-          translateTitle: this.translationEnabled,
+          translateTitle: this.translationEnabled && this.listTitlesEnabled,
           translationPriority: this.translationPriorityFor(index),
           localOnly: this.isLocalOnlyItem(item),
           cloudOnly: this.isCloudIdentityItem(item),
@@ -4818,8 +4822,9 @@ export struct DownloadScene {
             canRandom: this.visibleItems.length > 0,
             canRetry: this.hasIncompleteDownloads(),
             maxExpandedHeight: this.downloadToolActionsMaxHeight(),
-            showTranslationButton: this.translationButtonsVisible,
-            translationEnabled: this.translationEnabled,
+            // 顶栏已经有同一个「列表标题翻译」按钮，FAB 里再放一个就是重复入口，关掉。
+            showTranslationButton: false,
+            translationEnabled: this.translationEnabled && this.listTitlesEnabled,
             side: this.floatingActionSide,
             onToggle: () => {
               this.downloadActionsExpanded = !this.downloadActionsExpanded;
@@ -4856,13 +4861,20 @@ export struct DownloadScene {
               this.redownloadIncompleteDownloads();
             },
             onTranslate: () => {
-              const nextTranslation = !this.translationEnabled;
-                ehTranslationService.setEnabled(nextTranslation);
-                showTranslationToggleFeedback(this.getUIContext(), nextTranslation);
-
-              console.info('[TranslationDiag] FAB toggle: next=' + nextTranslation.toString() +
-                ' storageReadback=' + (AppStorage.get<boolean>(TRANSLATION_ENABLED_KEY) ?? false).toString() +
-                ' storageLinkReadback=' + this.translationEnabled.toString());
+              // 与列表页同一套语义：只切「列表标题翻译」，关闭时不连坐总开关。
+              const nextTranslation = !(this.translationEnabled && this.listTitlesEnabled);
+              if (nextTranslation) {
+                AppStorage.setOrCreate<boolean>(TRANSLATION_ENABLED_KEY, true);
+                appSettingsStore.setValue('translation_enabled', 'On');
+              }
+              AppStorage.setOrCreate<boolean>(TRANSLATION_LIST_TITLES_KEY, nextTranslation);
+              appSettingsStore.setValue('translation_list_titles_enabled', nextTranslation ? 'On' : 'Off');
+              const toggleContext = getAbilityContext();
+              if (toggleContext !== undefined) {
+                appSettingsStore.save(toggleContext).catch(() => {
+                });
+              }
+              showTranslationToggleFeedback(this.getUIContext(), nextTranslation, 'list');
             },
             onSelectAll: () => {
               this.selectAllVisibleDownloads();

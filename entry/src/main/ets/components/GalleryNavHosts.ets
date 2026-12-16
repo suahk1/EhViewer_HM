@@ -1,4 +1,7 @@
 import { EhNavBar, EhTitleBarBackdrop } from './NavigationComponents';
+import { TRANSLATION_ENABLED_KEY, TRANSLATION_LIST_TITLES_KEY } from '../services/EhTranslationService';
+import { appSettingsStore } from '../services/AppSettingsStore';
+import { getAbilityContext, showTranslationToggleFeedback } from '../shared/AppRuntime';
 import { immersiveChromeHeightFromOffset } from '../shared/AppRuntime';
 import { uiTitleBarFadeHeight } from '../shared/AppSurfaceStyle';
 
@@ -57,6 +60,9 @@ export struct GalleryHomeNavBarHost {
   };
   onBookmarkButton: () => void = () => {
   };
+  @StorageLink(TRANSLATION_ENABLED_KEY) translationEnabled: boolean = false;
+  @StorageLink(TRANSLATION_LIST_TITLES_KEY) listTitlesEnabled: boolean = true;
+
   onKeywordChange: (value: string) => void = (_value: string) => {
   };
   onRefresh: () => void = () => {
@@ -72,6 +78,27 @@ export struct GalleryHomeNavBarHost {
       searchPlaceholder: this.searchPlaceholder,
       filterActive: this.filterActive,
       showSearchButton: this.showSearchButton,
+      showTranslateButton: true,
+      onToggleTranslate: () => {
+        // 总开关没开时点一下应当直接生效：同时打开总开关与列表标题，
+        // 否则用户点了按钮界面毫无变化（原先只切子开关）。
+        const active = this.translationEnabled && this.listTitlesEnabled;
+        const next = !active;
+        if (next) {
+          // 仅开启时补开总开关；关闭只关「列表标题」这一项，
+          // 不能连坐总开关，否则详情、评论会一起被关掉。
+          AppStorage.setOrCreate<boolean>(TRANSLATION_ENABLED_KEY, true);
+          appSettingsStore.setValue('translation_enabled', 'On');
+        }
+        AppStorage.setOrCreate<boolean>(TRANSLATION_LIST_TITLES_KEY, next);
+        appSettingsStore.setValue('translation_list_titles_enabled', next ? 'On' : 'Off');
+        const toggleContext = getAbilityContext();
+        if (toggleContext !== undefined) {
+          appSettingsStore.save(toggleContext).catch(() => {
+          });
+        }
+        showTranslationToggleFeedback(this.getUIContext(), next, 'list');
+      },
       showFavoriteButton: this.showFavoriteButton,
       showBookmarkButton: this.showBookmarkButton,
       showCloudMatchButton: this.showCloudMatchButton,

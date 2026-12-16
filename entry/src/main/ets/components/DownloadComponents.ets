@@ -349,22 +349,42 @@ export struct DownloadToolColumn {
 
   private actionIcon(index: number): Resource {
     const kind = this.actionKind(index);
-    if (kind === 'select') return $r('sys.symbol.checkmark_circle');
+    // 统一为描边（线性）风格：实心块图标（play_fill / pause_fill 等）在这排里显得粗一圈，已换线框版。
+    if (kind === 'select') return $r('sys.symbol.list_checkmask');
     if (kind === 'label') return $r('sys.symbol.folder');
     if (kind === 'export') return $r('sys.symbol.archivebox');
     if (kind === 'delete') return $r('sys.symbol.trash');
     if (kind === 'status') return $r('sys.symbol.funnel');
-    if (kind === 'sort') return $r('sys.symbol.list_number');
-    if (kind === 'jump') return $r('sys.symbol.chevron_forward');
-    if (kind === 'start') return $r('sys.symbol.play_fill');
-    if (kind === 'stop') return $r('sys.symbol.pause_fill');
+    if (kind === 'sort') return $r('sys.symbol.text_and_arrow_up_and_down');
+    if (kind === 'jump') return $r('sys.symbol.arrow_right_to_line');
+    if (kind === 'start') return $r('sys.symbol.play');
+    if (kind === 'stop') return $r('sys.symbol.stop_circle');
     if (kind === 'scan') return $r('sys.symbol.doc_text_badge_magnifyingglass');
-    if (kind === 'rematch') return $r('sys.symbol.arrow_clockwise');
-    if (kind === 'dedupe') return $r('sys.symbol.arrow_up_circle');
+    if (kind === 'rematch') return $r('sys.symbol.link');
+    if (kind === 'dedupe') return $r('sys.symbol.doc_text_on_doc_text');
     if (kind === 'translate') return $r('sys.symbol.translate');
     if (kind === 'random') return $r('sys.symbol.shuffle');
     if (kind === 'retry') return $r('sys.symbol.arrow_down_circle');
     return $r('sys.symbol.more');
+  }
+
+  // 同一排图标按字形实测大小单独给字号：funnel/scan/link/sort/select 等字面 0.83-0.92em 缩到 18-19，
+  // 跳转（0.53em 高最显小）放到 25，shuffle（0.73em）放到 22，停止/补缺（0.92em）缩到 18，
+  // 视觉体量拉齐；线粗是字体自带 0.064em，随字号等比，不额外调 fontWeight。
+  private actionIconSize(index: number): number {
+    const kind = this.actionKind(index);
+    if (kind === 'select') return 19;
+    if (kind === 'status') return 19;
+    if (kind === 'jump') return 25;
+    if (kind === 'start') return 20;
+    if (kind === 'stop') return 18;
+    if (kind === 'scan') return 19;
+    if (kind === 'rematch') return 19;
+    if (kind === 'random') return 22;
+    if (kind === 'retry') return 18;
+    if (kind === 'sort') return 19;
+    if (kind === 'dedupe') return 18;
+    return 20;
   }
 
   private actionEnabled(index: number): boolean {
@@ -501,6 +521,9 @@ export struct DownloadToolColumn {
     ActionBubble({
       label: this.actionLabel(index),
       symbolIcon: this.actionIcon(index),
+      // 查重：两张叠放文档（后描边 + 前实心），系统没有现成「一白一黑」符号，在 ActionBubble 里叠出来。
+      docPairIcon: this.actionKind(index) === 'dedupe',
+      iconSize: this.actionIconSize(index),
       isEnabled: this.actionEnabled(index),
       checked: this.actionKind(index) === 'translate' && this.translationEnabled,
       active: this.activeActionIndex === index,

@@ -17,6 +17,7 @@ import {
 } from '../services/AppSettingsStore';
 import {
   TRANSLATION_ENABLED_KEY,
+  TRANSLATION_LIST_TITLES_KEY,
   ehTranslationService,
   translationPriorityForIndex,
 } from '../services/EhTranslationService';
@@ -319,6 +320,7 @@ export struct GalleryListContent {
   }
   @StorageProp('statusBarHeight') statusBarHeightPx: number = 0;
   @StorageLink(TRANSLATION_ENABLED_KEY) translationEnabled: boolean = false;
+  @StorageLink(TRANSLATION_LIST_TITLES_KEY) listTitlesEnabled: boolean = true;
   @StorageProp(TRANSLATION_BUTTONS_VISIBLE_KEY) translationButtonsVisible: boolean = true;
   @StorageProp(FLOATING_ACTION_HOLDING_HAND_REVISION_KEY) @Watch('onHoldingHandSettingChanged')
   holdingHandSettingRevision: number = 0;
@@ -349,6 +351,11 @@ export struct GalleryListContent {
     this.translationVisibleItems = [];
     this.translationVisibleStart = -1;
     this.translationVisibleEnd = -1;
+    // 数据到位后立刻按前几屏初始化可见范围：首屏不触发 onScrollIndex，
+    // 等不到范围就会让所有卡片 priority=0，翻译永不发起。
+    setTimeout(() => {
+      this.initVisibleTranslationRange();
+    }, 0);
     if (this.galleries.length === 0) {
       this.galleryThumbnailAspectRatioAverage = 0.75;
       this.thumbnailDimensionsReady = true;
@@ -607,15 +614,38 @@ export struct GalleryListContent {
 
   private setVisibleTranslationRange(start: number, end: number): void {
     this.translationVisibleItems = [];
-    if (this.translationVisibleStart !== start || this.translationVisibleEnd !== end) {
-      this.translationVisibleStart = start;
-      this.translationVisibleEnd = end;
+    // 上下各放宽两屏：滚动时前后卡片的译文提前就绪，避免滚动中反复出现
+    // 「先原文、几百毫秒后跳译文」；同时首屏 first=last=0 时也能覆盖到前几行。
+    const columns = Math.max(1, this.galleryColumnCount());
+    const padding = columns * 2;
+    const from = Math.max(0, start - padding);
+    const to = Math.min(Math.max(0, this.galleries.length - 1), end + padding);
+    if (this.translationVisibleStart !== from || this.translationVisibleEnd !== to) {
+      this.translationVisibleStart = from;
+      this.translationVisibleEnd = to;
+    }
+  }
+
+  private initVisibleTranslationRange(): void {
+    if (this.galleries.length === 0) {
+      return;
+    }
+    const columns = Math.max(1, this.galleryColumnCount());
+    const last = Math.min(this.galleries.length - 1, columns * 4 - 1);
+    if (this.translationVisibleStart !== 0 || this.translationVisibleEnd !== last) {
+      this.translationVisibleStart = 0;
+      this.translationVisibleEnd = last;
     }
   }
 
   private translationPriorityFor(index: number): number {
     if (!this.translationEnabled) {
       return 0;
+    }
+    // 可见范围还没上报（首屏刚渲染、刚打开开关、重启后）时按前两屏估算，
+    // 否则全判为不可见，首屏永远不翻，要等用户滚一下才开始。
+    if (this.translationVisibleStart < 0 || this.translationVisibleEnd < 0) {
+      return index < Math.max(1, this.galleryColumnCount()) * 4 ? 2 : 1;
     }
     return translationPriorityForIndex(index, this.translationVisibleStart, this.translationVisibleEnd,
       this.galleryColumnCount());
@@ -1442,7 +1472,7 @@ export struct GalleryListContent {
       if (galleryListMode() === 'Thumb') {
         GalleryThumbCard({
           gallery: gallery,
-          translateTitle: this.translationEnabled,
+          translateTitle: this.translationEnabled && this.listTitlesEnabled,
           translationPriority: this.translationPriorityFor(index),
           onLongPress: (pressed: GalleryInfo) => {
             this.onLongPressGallery(pressed);
@@ -1464,7 +1494,7 @@ export struct GalleryListContent {
       } else {
         GalleryListRow({
           gallery: gallery,
-          translateTitle: this.translationEnabled,
+          translateTitle: this.translationEnabled && this.listTitlesEnabled,
           translationPriority: this.translationPriorityFor(index),
           onLongPress: (pressed: GalleryInfo) => {
             this.onLongPressGallery(pressed);
@@ -1498,7 +1528,7 @@ export struct GalleryListContent {
     FlowItem() {
       GalleryThumbCard({
         gallery: gallery,
-        translateTitle: this.translationEnabled,
+        translateTitle: this.translationEnabled && this.listTitlesEnabled,
         translationPriority: this.translationPriorityFor(index),
         onLongPress: (pressed: GalleryInfo) => {
           this.onLongPressGallery(pressed);
@@ -1601,6 +1631,10 @@ export struct GalleryListContent {
     .height('100%')
     .onAppear(() => {
       this.restoreInitialListOffset();
+      // 首屏不会触发 onScrollIndex，可见范围一直是 -1，
+      // 导致卡片优先级全为 0、翻译永远不发起（切开关后靠重渲染才恢复）。
+      // 列表出现时主动按前几屏初始化一次。
+      this.initVisibleTranslationRange();
     })
     .onScrollFrameBegin((offset: number, _state: ScrollState) => {
       const remaining = this.handleScrollFrame(offset);
@@ -1928,16 +1962,29 @@ export struct GalleryListContent {
         FloatingActionDock({ side: this.floatingActionSide, extraBottomAvoid: this.dockFabReserve() }) {
         if (this.shouldShowSearchOnlyFab()) {
           SearchActionColumn({
-            showTranslationButton: this.shouldShowTranslationAction(),
-            translationEnabled: this.translationEnabled,
+            // 顶栏已有同一「列表标题翻译」按钮，FAB 不重复放。
+            showTranslationButton: false,
+            translationEnabled: this.translationEnabled && this.listTitlesEnabled,
             side: this.floatingActionSide,
             onSearch: () => {
               this.onSearch();
             },
             onTranslate: () => {
-              const nextTranslation = !this.translationEnabled;
-              ehTranslationService.setEnabled(nextTranslation);
-              showTranslationToggleFeedback(this.getUIContext(), nextTranslation);
+              const activeTranslation = this.translationEnabled && this.listTitlesEnabled;
+              const nextTranslation = !activeTranslation;
+              if (nextTranslation) {
+                // 同顶栏按钮：关闭只关列表项，不连坐总开关。
+                AppStorage.setOrCreate<boolean>(TRANSLATION_ENABLED_KEY, true);
+                appSettingsStore.setValue('translation_enabled', 'On');
+              }
+              AppStorage.setOrCreate<boolean>(TRANSLATION_LIST_TITLES_KEY, nextTranslation);
+              appSettingsStore.setValue('translation_list_titles_enabled', nextTranslation ? 'On' : 'Off');
+              const toggleContext = getAbilityContext();
+              if (toggleContext !== undefined) {
+                appSettingsStore.save(toggleContext).catch(() => {
+                });
+              }
+              showTranslationToggleFeedback(this.getUIContext(), nextTranslation, 'list');
             },
             onSideChange: (side: string) => {
               this.floatingActionSideController.handleManualSide(side);
@@ -1952,8 +1999,9 @@ export struct GalleryListContent {
             canRandom: this.canRandom,
             canImageSearch: !this.useLocalSearchBar,
             canBookmark: this.showBookmarkButton,
-            showTranslationButton: this.shouldShowTranslationAction(),
-            translationEnabled: this.translationEnabled,
+            // 顶栏已有同一「列表标题翻译」按钮，FAB 不重复放。
+            showTranslationButton: false,
+            translationEnabled: this.translationEnabled && this.listTitlesEnabled,
             maxExpandedHeight: this.quickActionsMaxHeight(),
             side: this.floatingActionSide,
             onToggle: this.onToggleActions,
@@ -1963,9 +2011,21 @@ export struct GalleryListContent {
             },
             onRefresh: this.onRefresh,
             onTranslate: () => {
-              const nextTranslation = !this.translationEnabled;
-              ehTranslationService.setEnabled(nextTranslation);
-              showTranslationToggleFeedback(this.getUIContext(), nextTranslation);
+              const activeTranslation = this.translationEnabled && this.listTitlesEnabled;
+              const nextTranslation = !activeTranslation;
+              if (nextTranslation) {
+                // 同顶栏按钮：关闭只关列表项，不连坐总开关。
+                AppStorage.setOrCreate<boolean>(TRANSLATION_ENABLED_KEY, true);
+                appSettingsStore.setValue('translation_enabled', 'On');
+              }
+              AppStorage.setOrCreate<boolean>(TRANSLATION_LIST_TITLES_KEY, nextTranslation);
+              appSettingsStore.setValue('translation_list_titles_enabled', nextTranslation ? 'On' : 'Off');
+              const toggleContext = getAbilityContext();
+              if (toggleContext !== undefined) {
+                appSettingsStore.save(toggleContext).catch(() => {
+                });
+              }
+              showTranslationToggleFeedback(this.getUIContext(), nextTranslation, 'list');
             },
             onRandom: this.onRandom,
             onImageSearch: () => {
